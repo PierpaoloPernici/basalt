@@ -113,6 +113,16 @@ void Session::dense(Work& w, const Dense& m, const float* x, int rows, float* y)
     mx8(w, mx, x, rows, y);
 }
 
+void Session::mx8_relu2(Work& w, const Mx8& m, float* x, int rows, float* y) {
+    if (rows > kRows) {
+        relu2(x, x, (int64_t) rows * m.K, g_.clamp, stream_);
+        mx8(w, m, x, rows, y);
+        return;
+    }
+    relu2_q8_1(x, w.xq, rows, (int) m.K, g_.clamp, stream_);
+    mx8(w, m, x, rows, y, false);
+}
+
 void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
     if (rows > kRows) {
         prompt_->bf16(w, n_out, K, x, rows, y, ld_y, stream_);
@@ -157,8 +167,13 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, const B
         gdp_prep(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
         gdp_scan(w.conv, ab, abw, st, st, rows, s, w.go, stream_);
     }
-    gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, stream_);
-    mx8(w, b.gdp.out, w.gn, rows, w.upd);
+    if (rows > kRows) {
+        gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, stream_);
+        mx8(w, b.gdp.out, w.gn, rows, w.upd);
+    } else {
+        gdp_gate_norm_q8_1(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.xq, stream_);
+        mx8(w, b.gdp.out, w.gn, rows, w.upd, false);
+    }
 }
 
 // The keys, values and indexer keys of the rows' attention inputs `x` into the cache; the indexer's query codes and head
@@ -266,8 +281,7 @@ void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring)
 
 void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out) {
     mx8(w, mw.sh_up, x, rows, w.ffh);
-    relu2(w.ffh, w.ffh, (int64_t) rows * mw.sh_up.rows, g_.clamp, stream_);
-    mx8(w, mw.sh_down, w.ffh, rows, out);
+    mx8_relu2(w, mw.sh_down, w.ffh, rows, out);
 }
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
@@ -280,8 +294,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, const
         if (b.b.kind == Kind::Mlp) {
             read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
             mx8(w, b.up, w.xf, rows, w.ffh);
-            relu2(w.ffh, w.ffh, (int64_t) rows * b.up.rows, g_.clamp, stream_);
-            mx8(w, b.down, w.ffh, rows, w.upd);
+            mx8_relu2(w, b.down, w.ffh, rows, w.upd);
             write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
             continue;
         }
