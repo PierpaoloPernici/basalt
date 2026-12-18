@@ -289,12 +289,33 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
                      KvFar far_kv, int head_dim, int64_t window, int64_t cap) {
     if (T <= 0) return;
-    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4 ||
-        (head_dim != 128 && head_dim != 256) || window < 0 || (q8.k && (head_dim != 256 || window > 0))) {
+    const bool q8_hd128 = q8.k && head_dim == 128 && !q8.k8v5;
+    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX ||
+        (head_dim != 128 && head_dim != 256) || window < 0 ||
+        (q8.k && head_dim != 256 && !q8_hd128) || (q8.k8v5 && head_dim != 256) ||
+        (q8.fp4 && head_dim != 256 && !q8_hd128) || (q8.k && window > 0 && head_dim != 128)) {
         basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout, cache or cell count (an NVFP4 cache: kv4_to_int8 first)");
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
+    if (q8_hd128) {
+        static std::atomic<bool> raised[64];
+        const int dev = opt_in_device();
+        constexpr int smem = (int) sizeof(PromptSmem16T<128>);
+        if (!raised[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(prompt_f16_kernel<128, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
+                basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
+                std::exit(1);
+            }
+            raised[dev].store(true, std::memory_order_release);
+        }
+        const int pb = PROWS / (n_head / n_kv);
+        const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
+        prompt_f16_kernel<128, true><<<grid, PNW * 32, (size_t) smem, st>>>(q, nullptr, nullptr, n_head, n_kv, pos0, T, out,
+                                                                           far_kv, q8.cs, window, cap, q8);
+        check("gqa_prompt_attn");
+        return;
+    }
     if (q8.k8v5) {
         launch_prompt_k8v5(q, q8, n_head, n_kv, pos0, T, out, st);
     } else if (q8.k) {
@@ -317,7 +338,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                 }
                 raised[dev].store(true, std::memory_order_release);
             }
-            prompt_f16_kernel<HD_><<<grid, PNW * 32, (size_t) smem, st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
+            prompt_f16_kernel<HD_, false><<<grid, PNW * 32, (size_t) smem, st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
                                                                             n_head, n_kv, pos0, T, out, far_kv, q8.cs, window, cap);
         };
         if (head_dim == 128) run(std::integral_constant<int, 128>{});

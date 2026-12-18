@@ -44,6 +44,9 @@ int main(int argc, char** argv) {
     check(ad.pretokenizer().ignore_merges, "and ignores merges as its tokenizer.json sets it");
     const program::GpuModes m = ad.gpu_modes();
     check(m.peer == 0 && m.split == 0 && m.tensor == 0, "one card only");
+    const model::KvFormats kf = ad.kv_formats();
+    check(kf.size() >= 3 && kf[0].names[0] == "fp16" && kf[1].names[0] == "int8" && kf[2].names[0] == "nvfp4",
+          "fp16 or the hybrid int8/NVFP4 cache");
     const model::TokenNames n = ad.token_names();
     check(n.turn == "<|start|>" && n.image_pad == "<|patch|>" && n.video_pad == "<|video|>",
           "the Atem turn and media placeholders");
@@ -88,6 +91,8 @@ int main(int argc, char** argv) {
             bool windows_ok = (int) g.windows.size() == 52;
             for (int il = 0; il < 52 && windows_ok; ++il) windows_ok = g.windows[(size_t) il] == (il % 4 == 3 ? 0 : 2048);
             check(windows_ok, "the geometry carries the per-layer sliding windows for the KV rings");
+            check(dense::kv_format_for_layer(g, 0, 2) == 0 && dense::kv_format_for_layer(g, 3, 2) == 2 &&
+                      dense::kv_format_for_layer(g, 0, 0) == 0, "sliding layers stay fp16 in a hybrid quantized run");
             dense::BlockDrafter bd;
             err.clear();
             check(muse_glimmer::block_meta(gg, bd, g.n_embd, g.n_layers, err), "the pack's DFlash 2 block drafter shape");

@@ -268,6 +268,15 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
 /// Cells of layer `il` in the cache: max_context for a full layer, min(max_context, window + kChunk) for a sliding-window
 /// layer with an fp16 cache and no K/V streaming (ring disabled for quantized or streamed caches).
 int64_t kv_layer_cap(int64_t max_context, int window, int kv, int64_t kv_resident);
+/// The cache format of a sliding-window layer stays fp16 (0) in a hybrid run: only full layers take the requested
+/// quantized format (`kv` is 0 fp16, 1 int8, 2 NVFP4, 3 K8V5).
+inline int kv_format_for_window(int window, int kv) { return window > 0 && kv != 0 ? 0 : kv; }
+inline int kv_format_for_layer(const Geometry& g, int il, int kv) {
+    const int window = il >= 0 && il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
+    return kv_format_for_window(window, kv);
+}
+/// Device bytes one cell of one attention layer takes in format `kv`.
+uint64_t kv_cell_bytes(const Geometry& g, int kv);
 /// The KV pool's cache ranges: the full layers' per-cell bytes and the sliding rings' (one shared ring capacity).
 bool pool_ranges(const Geometry& g, const Options& o, std::vector<uint64_t>& full, std::vector<uint64_t>& ring,
                  int64_t& ring_cap);

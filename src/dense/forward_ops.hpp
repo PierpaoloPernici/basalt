@@ -650,7 +650,12 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
         const size_t split = kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits);
         uint8_t* e4 = (uint8_t*) b.xq;
         float* e4s = prefill::fp8::act_scales(b.xq, T, AQ);
-        if (q8.k) {   // BF16 queries and output rows (fused gate only here)
+        if (q8.k && !fused_gate && HD == 128 && !q8.k8v5) {   // head width 128: the quantized cache decodes in the fp16 prompt kernel
+            kernels::to_f32(bf(b.qo), b.qfull, (int64_t) T * AQ, s);
+            kernels::gqa_prompt_attn(b.qfull, nullptr, nullptr, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read,
+                                     HD, L.window, cap);
+            kernels::attn_gate_sep_bf16(b.ao, bf(b.ag), T, AQ, bf(b.ag), b.hmax, s);
+        } else if (q8.k) {   // BF16 queries and output rows (fused gate only here)
             const kernels::KvInt8 r8 = prompt_cells(m, q8, pos + T, s);
             kernels::gqa_prompt_attn_bf16(bf(b.qo), g.n_head, g.n_kv, pos, T, bf(b.ao), s, r8, b.attn_split, split, read);
             if (q8.k8v5) kernels::kv8_rotate_rows(bf(b.ao), (int64_t) T * g.n_head, s);
@@ -711,7 +716,8 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
     }
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, HD, fused_gate, cap, nullptr, q8, far_kv);
-    kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
+    const kernels::KvInt8 prompt_q8 = HD == 128 ? q8 : prompt_cells(m, q8, pos + T, s);
+    kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_q8, b.attn_split,
                              kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s), HD,
                              L.window, cap);
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
@@ -965,9 +971,10 @@ static inline void batch_attn(Model& m, const Layer& L, int ai, int rows, int to
     const int64_t cap = kv_layer_cap(m.o.max_context, L.window, m.o.kv_format(), m.o.kv_resident);
     kernels::attn_qk_prepare_segs_dev(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, rows, g.n_head, g.n_kv,
                                       b.qo, meta, kv, kv_stride, s, g.head_dim, fused_gate, cap);
-    const bool k5 = !mtp && m.o.kv_k8v5;   // the MTP drafter's own cache is fp16
-    const bool i8 = !mtp && m.o.kv_quantized();
-    const bool f4 = i8 && m.o.kv_fp4;
+    const int fmt = kv_format_for_window(L.window, m.o.kv_format());
+    const bool k5 = !mtp && fmt == 3;   // the MTP drafter's own cache is fp16
+    const bool i8 = !mtp && fmt != 0;
+    const bool f4 = i8 && fmt == 2;
     const bool epi_gate = fused_gate && on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn_segs_dev(b.qo, g.n_head, g.n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, b.attn,
                                       cap, epi_gate ? nullptr : b.ao, s, epi_gate ? b.qfull : nullptr,

@@ -37,11 +37,11 @@ struct PromptScaleLog2 {
     static constexpr float value = HD == 256 ? kScaleLog2 : 0.08838834764831845f * 1.4426950408889634f;
 };
 
-template <int HD>
+template <int HD, bool Q8 = false>
 __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
-                                                              int64_t cs, int64_t window, int64_t cap) {
+                                                              int64_t cs, int64_t window, int64_t cap, KvInt8 q8 = {}) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     constexpr float kScale = PromptScaleLog2<HD>::value;
     PromptSmem16T<HD>& sm = *reinterpret_cast<PromptSmem16T<HD>*>(smem_raw);
@@ -85,8 +85,44 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             int64_t cell = ok ? pp : 0;
             if (cap > 0) cell %= cap;
             const bool fa = kv_far(far_kv, cell);
-            cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
-            cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
+            if constexpr (!Q8) {
+                cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
+                cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
+            } else {
+                const KvInt8& c8 = fa ? far_kv.q8 : q8;
+                const int64_t stride = fa ? 0 : q8.cs;
+                const uint4 zero = make_uint4(0, 0, 0, 0);
+                uint4 kw = zero, vw = zero;
+                if (ok) {
+                    if (c8.fp4) {
+                        const uint32_t kc_word = *reinterpret_cast<const uint32_t*>(
+                            kv_head((const uint8_t*) c8.k, stride, cell, n_kv, kvh, HD / 2) + c / 2);
+                        const uint32_t vc_word = *reinterpret_cast<const uint32_t*>(
+                            kv_head((const uint8_t*) c8.v, stride, cell, n_kv, kvh, HD / 2) + c / 2);
+                        const uint32_t ksc = kv_head((const uint8_t*) c8.ks, stride, cell, n_kv, kvh, HD / 16)[c / 16];
+                        const uint32_t vsc = kv_head((const uint8_t*) c8.vs, stride, cell, n_kv, kvh, HD / 16)[c / 16];
+                        kw = kv4_decode8(kc_word, ksc);
+                        vw = kv4_decode8(vc_word, vsc);
+                    } else {
+                        const int8_t* kp = kv_head((const int8_t*) c8.k, stride, cell, n_kv, kvh, HD) + c;
+                        const int8_t* vp = kv_head((const int8_t*) c8.v, stride, cell, n_kv, kvh, HD) + c;
+                        const float ks = __half2float(__ushort_as_half(
+                            kv_head((const uint16_t*) c8.ks, stride, cell, n_kv, kvh, HD / 64)[c / 64]));
+                        const float vs = __half2float(__ushort_as_half(
+                            kv_head((const uint16_t*) c8.vs, stride, cell, n_kv, kvh, HD / 64)[c / 64]));
+                        __half2 kh[4], vh[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            kh[e] = __floats2half2_rn((float) kp[2 * e] * ks, (float) kp[2 * e + 1] * ks);
+                            vh[e] = __floats2half2_rn((float) vp[2 * e] * vs, (float) vp[2 * e + 1] * vs);
+                        }
+                        kw = *reinterpret_cast<const uint4*>(kh);
+                        vw = *reinterpret_cast<const uint4*>(vh);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&sm.k[r][c]) = kw;
+                *reinterpret_cast<uint4*>(&sm.v[r][c]) = vw;
+            }
         }
         asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
         __syncthreads();

@@ -57,10 +57,15 @@ public:
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
         return has_drafter(o.model) ? default_spec() : 0;
     }
-    // the first cut runs the fp16 cache only
-    model::KvFormats kv_formats() const override { return {{"fp16"}}; }
+    // fp16, or a hybrid cache: the 39 sliding-window layers stay fp16 and the 13 full layers take int8 or NVFP4
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"nvfp4"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt muse_glimmer")) return code;
+        if (o.kv != "fp16" && o.kv_resident > 0) {
+            basalt::log::error("basalt muse_glimmer", "--kv-resident %lld: not with --kv %s (the hybrid cache keeps its sliding rings on the card)",
+                               (long long) o.kv_resident, o.kv.c_str());
+            return 2;
+        }
         if (o.kv_resident < 0) {
             basalt::log::error("basalt muse_glimmer", "--kv-resident %lld: cells per attention layer kept in VRAM, or 0 (all)",
                                (long long) o.kv_resident);

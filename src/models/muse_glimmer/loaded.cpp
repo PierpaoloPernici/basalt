@@ -48,8 +48,8 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.draft = draft;
     o.drafter = block ? dense::Drafter::Block : dense::Drafter::None;
     o.vision = vision;
-    o.kv_int8 = false;
-    o.kv_fp4 = false;
+    o.kv_int8 = kv == "int8" || kv == "nvfp4";
+    o.kv_fp4 = kv == "nvfp4";
     o.kv_k8v5 = false;
     o.kv_resident = kv_resident;
     o.arch = kArch;
@@ -68,7 +68,6 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.vision_video_raster = true;
     o.vision_video_first_frame_ts = true;
     o.vision_video_max_frames = 600;
-    (void) kv;   // the adapter accepts fp16 alone (model::check_kv)
     return o;
 }
 

@@ -210,18 +210,25 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
 }
 
 int64_t kv_layer_cap(int64_t max_context, int window, int kv, int64_t kv_resident) {
-    if (window <= 0 || kv != 0 || kv_resident != 0) return max_context;
+    if (window <= 0 || kv_resident != 0) return max_context;
     return std::min<int64_t>(max_context, (int64_t) window + kChunk);
 }
+uint64_t kv_cell_bytes(const Geometry& g, int kv) { return cell_bytes(g, kv); }
 
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
     const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
-    const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
+    const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 && g.head_dim == 256 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
     return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
-    return (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * g.attn_layers() * cell_bytes(g, kv);
+    const int64_t kept = resident_cells(max_context, kv_resident);
+    if (kept >= max_context) return 0;
+    uint64_t n = 0;
+    for (int il = 0; il < g.n_layers; ++il)
+        if (g.kinds[(size_t) il] == Mixer::Attention)
+            n += (uint64_t) (max_context - kept) * cell_bytes(g, kv_format_for_layer(g, il, kv));
+    return n;
 }
 
 uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident) {
@@ -230,9 +237,10 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
         return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4;
     }
     const int window = il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
+    const int fmt = kv_format_for_window(window, kv);
     const int64_t cap = kv_layer_cap(max_context, window, kv, kv_resident);
     const int64_t cells = resident_cells(cap, kv_resident);
-    return (uint64_t) cells * cell_bytes(g, kv) + 4 * 256;
+    return (uint64_t) cells * cell_bytes(g, fmt) + 4 * 256;
 }
 
 uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv, int64_t kv_resident, int lb, int le) {
@@ -503,7 +511,7 @@ uint64_t position_bytes(const Geometry& g, const Options& o) {
         if (g.kinds[(size_t) il] != Mixer::Attention) continue;
         const int window = il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
         if (kv_layer_cap(o.max_context, window, o.kv_format(), o.kv_resident) >= o.max_context)
-            bytes += cell_bytes(g, o.kv_format());   // a cache that grows with the context
+            bytes += cell_bytes(g, kv_format_for_window(window, o.kv_format()));   // a cache that grows with the context
     }
     if (o.drafter == Drafter::Mtp) bytes += cell_bytes(g, 0);
     return bytes;
@@ -545,12 +553,13 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
 }  // namespace
 
 namespace {
-void append_layer_cells(const Geometry& g, const Options& o, uint64_t kv_row, std::vector<uint64_t>& per) {
-    if (o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
-    else if (o.kv_quantized())
-        per.insert(per.end(), {kernels::kv_code_bytes(kv_row, o.kv_fp4), kernels::kv_code_bytes(kv_row, o.kv_fp4),
-                               kernels::kv_scale_bytes(kv_row, o.kv_fp4), kernels::kv_scale_bytes(kv_row, o.kv_fp4)});
-    else per.insert(per.end(), {kv_row * 2, kv_row * 2});
+void append_layer_cells(uint64_t kv_row, int format, std::vector<uint64_t>& per) {
+    if (format == 3) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
+    else if (format != 0) {
+        const bool f4 = format == 2;
+        per.insert(per.end(), {kernels::kv_code_bytes(kv_row, f4), kernels::kv_code_bytes(kv_row, f4),
+                               kernels::kv_scale_bytes(kv_row, f4), kernels::kv_scale_bytes(kv_row, f4)});
+    } else per.insert(per.end(), {kv_row * 2, kv_row * 2});
 }
 }  // namespace
 
@@ -564,15 +573,16 @@ bool pool_ranges(const Geometry& g, const Options& o, std::vector<uint64_t>& ful
         if (g.kinds[(size_t) il] != Mixer::Attention) continue;
         const int window = il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
         const int64_t cap = kv_layer_cap(o.max_context, window, o.kv_format(), o.kv_resident);
+        const int fmt = kv_format_for_window(window, o.kv_format());
         if (window > 0 && cap < o.max_context) {
             if (ring_cap != 0 && ring_cap != cap) return false;   // one ring capacity per model
             ring_cap = cap;
-            append_layer_cells(g, o, kv_row, ring);
+            append_layer_cells(kv_row, fmt, ring);
         } else {
-            append_layer_cells(g, o, kv_row, full);
+            append_layer_cells(kv_row, fmt, full);
         }
     }
-    if (o.layer_begin == 0 && o.drafter == Drafter::Mtp) append_layer_cells(g, o, kv_row, full);
+    if (o.layer_begin == 0 && o.drafter == Drafter::Mtp) append_layer_cells(kv_row, 0, full);
     return true;
 }
 
@@ -662,8 +672,8 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     // the adapter refuses these at its flags; a caller of this stack that skips them gets the reason here, not cells
     // misread: the write's Hadamard transform and kv4_to_int8 take a head as one transform's width, the format lives in
     // the int8 buffers, and streamed cells are only ever read as int8
-    if (o.kv_fp4 && (g.head_dim != 256 || !o.kv_int8 || o.kv_resident > 0)) {
-        err = o.arch + ": --kv nvfp4 needs 256-wide heads, the int8 buffers (kv_int8) and every cell on the card (no --kv-resident)";
+    if (o.kv_fp4 && ((g.head_dim != 128 && g.head_dim != 256) || !o.kv_int8 || o.kv_resident > 0)) {
+        err = o.arch + ": --kv nvfp4 needs 128- or 256-wide heads, the int8 buffers (kv_int8) and every cell on the card (no --kv-resident)";
         return nullptr;
     }
     if (o.kv_k8v5 && (g.head_dim != 256 || o.kv_resident > 0)) {
@@ -832,7 +842,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             f.v = f.k + cells;
         }
     }
-    if (o.kv_fp4 && g.attn_layers() > 0) {
+    if (o.kv_fp4 && g.head_dim == 256 && g.attn_layers() > 0) {
         const size_t cells = (size_t) o.max_context * g.n_kv * g.head_dim;
         void* p = nullptr;
         if (cudaMalloc(&p, (size_t) o.max_context * cell_bytes(g, 1)) != cudaSuccess) {

@@ -124,17 +124,18 @@ Result Session::decode_window(const model::DecodeRequest& r) {
                     plan.cap[idx] = cap;
                 }
             };
-            auto layer_cap = [&](int ai) {
+            auto layer_meta = [&](int ai) {
                 for (int il = m_.lb; il < m_.le; ++il)
                     if (m_.attn_index[(size_t) il] == ai) {
                         const int w = il < (int) g_.windows.size() ? g_.windows[(size_t) il] : 0;
-                        return kv_layer_cap(m_.o.max_context, w, m_.o.kv_format(), m_.o.kv_resident);
+                        return std::pair<int64_t, int>(kv_layer_cap(m_.o.max_context, w, m_.o.kv_format(), m_.o.kv_resident),
+                                                       kv_format_for_layer(g_, il, m_.o.kv_format()));
                     }
-                return m_.o.max_context;
+                return std::pair<int64_t, int>(m_.o.max_context, 0);
             };
             for (int ai = 0; ai < m_.n_attn; ++ai) {
-                const int64_t cap = layer_cap(ai);
-                if (m_.o.kv_quantized()) {
+                const auto [cap, fmt] = layer_meta(ai);
+                if (fmt != 0) {
                     const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
                     const size_t cs = q8.cs;
                     if (q8.k8v5) {
@@ -332,17 +333,18 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
                     plan.cap[idx] = cap;
                 }
             };
-            auto layer_cap = [&](int ai) {
+            auto layer_meta = [&](int ai) {
                 for (int il = m_.lb; il < m_.le; ++il)
                     if (m_.attn_index[(size_t) il] == ai) {
                         const int w = il < (int) g_.windows.size() ? g_.windows[(size_t) il] : 0;
-                        return kv_layer_cap(m_.o.max_context, w, m_.o.kv_format(), m_.o.kv_resident);
+                        return std::pair<int64_t, int>(kv_layer_cap(m_.o.max_context, w, m_.o.kv_format(), m_.o.kv_resident),
+                                                       kv_format_for_layer(g_, il, m_.o.kv_format()));
                     }
-                return m_.o.max_context;
+                return std::pair<int64_t, int>(m_.o.max_context, 0);
             };
             for (int ai = 0; ai < m_.n_attn; ++ai) {
-                const int64_t cap = layer_cap(ai);
-                if (m_.o.kv_quantized()) {
+                const auto [cap, fmt] = layer_meta(ai);
+                if (fmt != 0) {
                     const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
                     const size_t cs = q8.cs;
                     if (q8.k8v5) {

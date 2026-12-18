@@ -55,9 +55,10 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
   off; thinking off renders as `low`, its least level. Common client spellings: `max` is `xhigh`, and `minimal` is off.
 - The serve dialect is `muse_glimmer`: the pack's Atem template, `to=self` reasoning blocks, `to=user` / `to=commentary`
   answers and one Atem `<atem:function_calls>` tool call per assistant message.
-- KV cache: fp16 only. The 13 full layers hold the whole context; the 39 sliding-window layers keep a ring of
-  window + prompt-chunk cells (2,048 + 4,096), so a long context costs only the full layers' cells plus ~240 MiB of
-  rings. `--kv` quantization is not done yet, and `--kv-resident` streaming keeps the uniform full layout.
+- KV cache: `--kv fp16` (default), or the hybrid `--kv int8` / `--kv nvfp4`: the 39 sliding-window layers stay fp16
+  in a ring of window + prompt-chunk cells (2,048 + 4,096) and only the 13 full layers are quantized. With NVFP4 on
+  the full layers, 1M context fits a 32 GB card (about 3.7 KiB/position plus ~240 MiB of rings); `--kv-resident`
+  streaming is not available with a quantized hybrid cache.
 - Drafter: the pack's DFlash-2 block drafts with `--spec 16` (15 drafts and the anchor); `--spec 0` turns it off.
 - Images: `--vision dynamic` (or a GPU number) starts the in-engine encoder. An image is resized to its aspect-ratio
   patch grid (28-pixel merged cells, at most 4,096 merged tokens) and encoded on the card by the 50-layer vision tower;
