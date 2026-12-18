@@ -47,8 +47,8 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
                      const uint32_t* tree_mask, int head_dim, int64_t window) {
-    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
-        (window > 0 ? max_cells < window + T - 1 : pos0 + T > max_cells) ||
+    const bool fits_cache = pos0 + T <= max_cells || (window > 0 && max_cells >= window + T - 1);
+    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || !fits_cache ||
         (head_dim != 128 && head_dim != 256) || window < 0) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
@@ -82,7 +82,7 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     d.n = n_seg;
     for (int k = 0; k < n_seg; ++k) {
         const GqaSeg& g = segs[k];
-        if (g.T < 1 || (g.window > 0 ? max_cells < g.window + g.T - 1 : g.pos0 + g.T > max_cells) ||
+        if (g.T < 1 || !(g.pos0 + g.T <= max_cells || (g.window > 0 && max_cells >= g.window + g.T - 1)) ||
             d.row0[k] + g.T > kGqaMaxWindow || g.window < 0) {
             basalt::log::error("basalt", "gqa_decode_attn_segs: invalid segment");
             std::exit(1);
