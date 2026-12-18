@@ -2,8 +2,8 @@
 
 Meta's **Muse Glimmer 1.5 30B** ([Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), Apache-2.0): a
 dense 30B multimodal model (text, image and video) with quantization-aware-trained NVFP4 weights and an optional
-DFlash-2 assistant drafter. The engine port is in progress: the pack converter and the float reference
-(`tools/muse_glimmer_reference.py`) are in place, the model itself is not loadable yet.
+DFlash-2 assistant drafter. The text model, the DFlash-2 drafter and the Atem serve dialect run on one card; the vision
+tower (`vision/mmproj`, projector `muse_glimmerv`) is converted but not yet ported, so `--vision` does not start yet.
 
 ## Pack
 
@@ -51,9 +51,23 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
 ## Prompt and decode
 
 - Recommended sampling (the pack's `general.sampling.*`): temperature 1.0, top p 0.95, top k 64.
-- Reasoning effort: `low`, `medium`, `high`, `xhigh` (the template's default is `xhigh`).
-- The hybrid KV cache keeps the 39 sliding-window layers in fp16 over their window and the 13 global layers over the
-  whole context; upstream engines quantize the global layers alone.
+- Reasoning effort: `low`, `medium`, `high`, `xhigh` (the template's default is `xhigh`). The template has no switch
+  off; thinking off renders as `low`, its least level. Common client spellings: `max` is `xhigh`, and `minimal` is off.
+- The serve dialect is `muse_glimmer`: the pack's Atem template, `to=self` reasoning blocks, `to=user` / `to=commentary`
+  answers and one Atem `<atem:function_calls>` tool call per assistant message.
+- KV cache: fp16 only. This first port allocates the whole context for every layer and masks the 39 sliding-window
+  layers to their window; ring cells for those layers and `--kv` quantization are not done yet.
+- Drafter: the pack's DFlash-2 block drafts with `--spec 16` (15 drafts and the anchor); `--spec 0` turns it off.
+- Known limit: multi-GPU is not wired yet (`--gpu-mode` has no mode on this model).
+
+## Verification
+
+`tests/models/muse_glimmer/adapter_test` checks the pack metadata, the 39 sliding-window / 13 NoPE layer flags and the
+DFlash-2 shape. `tests/models/muse_glimmer/forward_parity_test` (a pack and its GPU) compares the prompt rows' logits
+against `tools/muse_glimmer_reference.py --logits-out` and the reference's greedy tokens: `13796, 26, 589, 7963` on
+`The capital of France is`, with the logits within 0.64 max absolute of the float32 reference (a BF16/FP16 simulation of
+the same forward is 0.69). `muse_glimmer_parity` checks the shared kernels at the model's geometry (head width 128,
+window 2048, NoPE, the separate gate and the logits' cap), and `tests/kernels` runs its microbench lines.
 
 ## Reference
 
