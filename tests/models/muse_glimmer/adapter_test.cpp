@@ -85,6 +85,9 @@ int main(int argc, char** argv) {
                 (is_full ? full : swa)++;
             }
             check(flags_ok && swa == 39 && full == 13, "39 sliding-window layers (window 2048) and 13 NoPE full layers");
+            bool windows_ok = (int) g.windows.size() == 52;
+            for (int il = 0; il < 52 && windows_ok; ++il) windows_ok = g.windows[(size_t) il] == (il % 4 == 3 ? 0 : 2048);
+            check(windows_ok, "the geometry carries the per-layer sliding windows for the KV rings");
             dense::BlockDrafter bd;
             err.clear();
             check(muse_glimmer::block_meta(gg, bd, g.n_embd, g.n_layers, err), "the pack's DFlash 2 block drafter shape");

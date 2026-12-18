@@ -74,20 +74,33 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         }
     };
     const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
-    // with the KV pool every per-position cache of the session shares one range of the whole context, a position's cells
-    // side by side (core::PooledKv::add_cells), backed on demand (kv_back); the caches in the order the loop below takes them
-    std::vector<void*> cells_at;
-    size_t cell_next = 0;
+    // with the KV pool the full layers' cells share one range of the context and the sliding-window rings one range of
+    // their ring capacity, a position's cells side by side (core::PooledKv::add_cells), backed on demand (kv_back)
+    std::vector<void*> full_at, ring_at;
+    int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
+    size_t full_next = 0, ring_next = 0;
     if (pooled) {
-        const std::vector<uint64_t> per = pool_cells(g, m.o);
-        if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err) == 0) return false;
+        std::vector<uint64_t> full, ring;
+        if (!pool_ranges(g, m.o, full, ring, ring_cap)) {
+            err = m.o.arch + ": sliding-window layers of different ring capacities";
+            return false;
+        }
+        if (!full.empty() && (full_cs = st.pooled.add_cells(full, m.o.max_context, full_at, err)) == 0) return false;
+        if (!ring.empty() && (ring_cs = st.pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
     }
-    // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next
-    const auto cache = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
-        if (!pooled) return st.arena.take_bytes((size_t) (per_cell * n_cells));
-        return cells_at[cell_next++];
-    };
+    std::vector<int> attn_ils;
+    for (int il = m.lb; il < m.le; ++il)
+        if (g.kinds[(size_t) il] == Mixer::Attention) attn_ils.push_back(il);
     for (int i = 0; i < m.n_attn; ++i) {
+        const int il = attn_ils[(size_t) i];
+        const int window = il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
+        const int64_t cap = kv_layer_cap(m.o.max_context, window, m.o.kv_format(), m.o.kv_resident);
+        const bool ring_layer = pooled && ring_cs != 0 && window > 0 && cap < m.o.max_context;
+        auto take = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
+            if (!pooled) return st.arena.take_bytes((size_t) (per_cell * n_cells));
+            if (ring_layer) return ring_at[ring_next++];
+            return full_at[full_next++];
+        };
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
         if (n_far > 0) far_view(st.far_kv.back());
@@ -96,13 +109,13 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             q8.fp4 = f4;
             q8.k8v5 = m.o.kv_k8v5;
             if (m.o.kv_k8v5) {
-                q8.k = (int8_t*) cache(kernels::kv8_key_bytes(kv_row), (uint64_t) near_cells);
-                q8.v = (int8_t*) cache(kernels::kv8_value_bytes(kv_row), (uint64_t) near_cells);
+                q8.k = (int8_t*) take(kernels::kv8_key_bytes(kv_row), (uint64_t) near_cells);
+                q8.v = (int8_t*) take(kernels::kv8_value_bytes(kv_row), (uint64_t) near_cells);
             } else {
-                q8.k = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.v = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.ks = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.vs = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.k = (int8_t*) take(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.v = (int8_t*) take(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.ks = (uint16_t*) take(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.vs = (uint16_t*) take(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
             }
             st.kc.push_back(nullptr);
             st.vc.push_back(nullptr);
@@ -110,16 +123,26 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
                 err = m.o.arch + ": the KV cache does not fit the session's arena";
                 return false;
             }
+            q8.cs = pooled ? full_cs : 0;
         } else {
-            st.kc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
-            st.vc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
+            const uint64_t dev_cells = m.o.kv_resident > 0 ? (uint64_t) near_cells : (uint64_t) cap;
+            st.kc.push_back((uint16_t*) take(kv_row * 2, dev_cells));
+            st.vc.push_back((uint16_t*) take(kv_row * 2, dev_cells));
+            q8.cs = pooled ? (ring_layer ? ring_cs : full_cs) : 0;
         }
-        q8.cs = st.pooled.stride();   // (the fp16 caches' too)
         st.kq.push_back(q8);
     }
     if (mtp) {
-        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
-        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
+        if (pooled) {
+            if (full_next + 2 > full_at.size()) { err = m.o.arch + ": the KV pool has no room for the drafter"; return false; }
+            st.mtp_kc = (uint16_t*) full_at[full_next++];
+            st.mtp_vc = (uint16_t*) full_at[full_next++];
+            st.mtp_cs = full_cs;
+        } else {
+            st.mtp_kc = (uint16_t*) st.arena.take_bytes((size_t) (kv_row * 2 * (uint64_t) m.o.max_context));
+            st.mtp_vc = (uint16_t*) st.arena.take_bytes((size_t) (kv_row * 2 * (uint64_t) m.o.max_context));
+            st.mtp_cs = 0;
+        }
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);

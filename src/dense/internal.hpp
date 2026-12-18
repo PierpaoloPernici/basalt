@@ -286,6 +286,7 @@ struct SessionState {
     // the drafter (null without one): its KV, the last window's normed hidden rows, and the row waiting for the
     // token after it (cell tail_cell, -1 none)
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;
+    int64_t mtp_cs = 0;                            // the MTP cache's stride in the pooled range (0: its own buffer)
     float *hid = nullptr, *tail = nullptr, *chain = nullptr;   // chain: [2][n_embd]
     float* lp = nullptr;                         // the drafter's picks [kWindow][kLogprobStride]
     int32_t* win_tok = nullptr;                  // the last window's tokens (device)

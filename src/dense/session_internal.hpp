@@ -130,6 +130,13 @@ public:
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
     size_t running_bytes() const override;
     // session_state.cpp
+    struct RingInfo {
+        bool any = false;
+        uint8_t* base = nullptr;
+        int64_t cs = 0, cap = 0;
+        int window = 0;
+    };
+    RingInfo kv_ring_info() const;
     Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     Result running_restored(int64_t pos, const uint8_t* head) override;
     Result set_low_memory(bool, int64_t&) override;

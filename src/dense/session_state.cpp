@@ -4,6 +4,28 @@
 
 namespace basalt::dense {
 
+Session::RingInfo Session::kv_ring_info() const {
+    RingInfo ri;
+    std::vector<int> attn_ils;
+    for (int il = m_.lb; il < m_.le; ++il)
+        if (g_.kinds[(size_t) il] == Mixer::Attention) attn_ils.push_back(il);
+    for (int ai = 0; ai < m_.n_attn; ++ai) {
+        const int il = attn_ils[(size_t) ai];
+        const int window = il < (int) g_.windows.size() ? g_.windows[(size_t) il] : 0;
+        const int64_t cap = kv_layer_cap(m_.o.max_context, window, m_.o.kv_format(), m_.o.kv_resident);
+        if (window <= 0 || cap >= m_.o.max_context) continue;
+        if (!st_.pooled.empty()) {
+            ri.any = true;
+            ri.base = (uint8_t*) st_.kc[(size_t) ai];
+            ri.cs = st_.kq[(size_t) ai].cs;
+            ri.cap = cap;
+            ri.window = window;
+            return ri;
+        }
+    }
+    return ri;
+}
+
 Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     if (save) {
         if (Result r = settle(pos); !r.ok()) return r;
@@ -23,6 +45,17 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
             s.regions.push_back({st_.dk[l], block_ring_bytes()});
             s.regions.push_back({st_.dv[l], block_ring_bytes()});
         }
+    if (const RingInfo ri = kv_ring_info(); ri.any && ri.cs > 0 && ri.cap > 0 && ri.window > 0) {
+        const int64_t w = ri.window, cap = ri.cap;
+        if (pos > 0 && pos < w) {
+            s.regions.push_back({ri.base, (size_t) pos * (size_t) ri.cs});
+        } else if (pos >= w) {
+            const int64_t first = ((pos - w) % cap + cap) % cap;
+            const int64_t run = std::min<int64_t>(w, cap - first);
+            if (run > 0) s.regions.push_back({ri.base + (size_t) first * (size_t) ri.cs, (size_t) run * (size_t) ri.cs});
+            if (w - run > 0) s.regions.push_back({ri.base, (size_t) (w - run) * (size_t) ri.cs});
+        }
+    }
     s.stream = st_.stream;
     s.peer_regions.clear();
     s.further.clear();
@@ -126,7 +159,21 @@ size_t Session::cells_bytes(int64_t positions) const {
     const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
                       : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
                                      : 2 * row_bytes(false);
-    return (size_t) positions * (kv_layers() * main + (drafter_ ? 2 * row_bytes(false) : 0));
+    uint64_t cells = 0;
+    for (int ai = 0; ai < m_.n_attn; ++ai) {
+        int64_t cap = m_.o.max_context;
+        for (int il = m_.lb; il < m_.le; ++il)
+            if (m_.attn_index[(size_t) il] == ai) {
+                const int w = il < (int) g_.windows.size() ? g_.windows[(size_t) il] : 0;
+                cap = kv_layer_cap(m_.o.max_context, w, m_.o.kv_format(), m_.o.kv_resident);
+                break;
+            }
+        cells += (uint64_t) std::min<int64_t>(positions, cap);
+    }
+    const size_t peer_layers = kv_layers() - (size_t) m_.n_attn;
+    cells += (uint64_t) peer_layers * (uint64_t) positions;
+    cells += drafter_ ? (uint64_t) positions * 2 : 0;
+    return (size_t) (cells * main);
 }
 
 Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -143,26 +190,42 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
                    (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
         });
     };
+    std::vector<int64_t> caps;
+    auto scan_caps = [&](const Model& card, const SessionState&) {
+        for (int ai = 0; ai < card.n_attn; ++ai) {
+            int64_t cap = card.o.max_context;
+            for (int il = card.lb; il < card.le; ++il)
+                if (card.attn_index[(size_t) il] == ai) {
+                    const int w = il < (int) card.g.windows.size() ? card.g.windows[(size_t) il] : 0;
+                    cap = kv_layer_cap(card.o.max_context, w, card.o.kv_format(), card.o.kv_resident);
+                    break;
+                }
+            caps.push_back(cap);
+        }
+    };
+    scan_caps(m_, st_);
+    each_later_card([&](Model& card, SessionState& ss, int) { scan_caps(card, ss); });
     for (size_t i = 0; i < kv_layers() + (drafter_ ? 1 : 0); ++i) {
         const bool mtp = i == kv_layers();
         size_t j = i;
         const SessionState& ls = mtp ? st_ : kv_state(j);
         const core::OnDevice on(ls.dev);
-        cs_now = ls.pooled.stride();
+        const int64_t cells_i = mtp ? positions : std::min<int64_t>(positions, caps[j]);
+        cs_now = mtp ? st_.mtp_cs : ls.kq[j].cs;
         const bool quant = !mtp && m_.o.kv_quantized();
         const bool k5 = !mtp && m_.o.kv_k8v5;
         core::ConversationKv k;
         k.format = quant ? (k5 ? 4 : q_format()) : 1;
-        k.cells = positions;
+        k.cells = cells_i;
         k.heads = g_.n_kv;
         k.head_dim = g_.head_dim;
         k.page_size = 1;
-        const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-        const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
+        const size_t rows = (size_t) cells_i * (quant ? q_row() : row_bytes(false));
+        const size_t vrows = (size_t) cells_i * (quant ? v_row() : row_bytes(false));
         const size_t row_one = quant ? q_row() : row_bytes(false);
         const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
-        const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
-        const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
+        const size_t split = (size_t) std::min<int64_t>(f.at, cells_i) * row_one;
+        const size_t vsplit = (size_t) std::min<int64_t>(f.at, cells_i) * (quant ? v_row() : row_bytes(false));
         bool ok;
         if (quant) {
             const kernels::KvInt8& q = ls.kq[j];
@@ -193,23 +256,39 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
                    (a == n || basalt::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, cudaMemcpyDefault) == cudaSuccess);
         });
     };
+    std::vector<int64_t> caps;
+    auto scan_caps = [&](const Model& card, const SessionState&) {
+        for (int ai = 0; ai < card.n_attn; ++ai) {
+            int64_t cap = card.o.max_context;
+            for (int il = card.lb; il < card.le; ++il)
+                if (card.attn_index[(size_t) il] == ai) {
+                    const int w = il < (int) card.g.windows.size() ? card.g.windows[(size_t) il] : 0;
+                    cap = kv_layer_cap(card.o.max_context, w, card.o.kv_format(), card.o.kv_resident);
+                    break;
+                }
+            caps.push_back(cap);
+        }
+    };
+    scan_caps(m_, st_);
+    each_later_card([&](Model& card, SessionState& ss, int) { scan_caps(card, ss); });
     for (size_t i = 0; i < kv.size(); ++i) {
         const bool mtp = i == kv_layers();
         size_t j = i;
         const SessionState& ls = mtp ? st_ : kv_state(j);
         const core::OnDevice on(ls.dev);
-        cs_now = ls.pooled.stride();
+        const int64_t cells_i = mtp ? positions : std::min<int64_t>(positions, caps[j]);
+        cs_now = mtp ? st_.mtp_cs : ls.kq[j].cs;
         const bool quant = !mtp && m_.o.kv_quantized();
         const bool k5 = !mtp && m_.o.kv_k8v5;
         const core::ConversationKv& k = kv[i];
         if (k.format != (quant ? (k5 ? 4 : q_format()) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
             return fail(m_.o.arch + ": a parked conversation has other caches");
-        const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-        const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
+        const size_t rows = (size_t) cells_i * (quant ? q_row() : row_bytes(false));
+        const size_t vrows = (size_t) cells_i * (quant ? v_row() : row_bytes(false));
         const size_t row_one = quant ? q_row() : row_bytes(false);
         const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
-        const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
-        const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
+        const size_t split = (size_t) std::min<int64_t>(f.at, cells_i) * row_one;
+        const size_t vsplit = (size_t) std::min<int64_t>(f.at, cells_i) * (quant ? v_row() : row_bytes(false));
         bool ok;
         if (quant) {
             const kernels::KvInt8& q = ls.kq[j];

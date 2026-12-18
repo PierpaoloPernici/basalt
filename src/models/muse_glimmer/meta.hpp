@@ -97,6 +97,9 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
         return o;
     }
     o.kinds.assign((size_t) o.n_layers, dense::Mixer::Attention);
+    o.windows.assign((size_t) o.n_layers, 0);
+    for (int il = 0; il < o.n_layers; ++il)
+        if (sliding[(size_t) il]) o.windows[(size_t) il] = window;
     if (window <= 0) err = "muse_glimmer: attention.sliding_window is not positive";
     if (err.empty()) err = o.check();
     return o;

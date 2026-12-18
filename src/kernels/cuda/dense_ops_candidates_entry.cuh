@@ -275,8 +275,10 @@ __global__ void compact_tree_kv_kernel(KvCompactPlan plan, int64_t pos0, TreePat
     for (int k = 1; k < path.len; ++k) {
         const int src = path.idx[k];
         if (src != k) {
-            uint8_t* dst_p = base + (size_t) (pos0 + k) * st;
-            const uint8_t* src_p = base + (size_t) (pos0 + src) * st;
+            const int64_t ck = plan.cap[bi] > 0 ? (pos0 + k) % plan.cap[bi] : pos0 + k;
+            const int64_t cs = plan.cap[bi] > 0 ? (pos0 + src) % plan.cap[bi] : pos0 + src;
+            uint8_t* dst_p = base + (size_t) ck * st;
+            const uint8_t* src_p = base + (size_t) cs * st;
             if (aligned4) {
                 uint32_t* d4 = reinterpret_cast<uint32_t*>(dst_p);
                 const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src_p);

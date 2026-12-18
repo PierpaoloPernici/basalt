@@ -272,6 +272,51 @@ int main() {
         }
     }
 
+    // ---- a ring cache: prompt and decode rows past the ring capacity with the sliding window
+    {
+        const int64_t cap = 512, win = 256, ppos = 700, pt = 32;
+        const int64_t lo = std::max<int64_t>(0, ppos - win + 1);
+        const int64_t hi = ppos + pt;
+        std::vector<uint16_t> ring_k((size_t) cap * NKV * HD), ring_v(ring_k.size());
+        for (auto& x : ring_k) x = basalt::kernels::f16_from_f32(0.2f * nd(rng));
+        for (auto& x : ring_v) x = basalt::kernels::f16_from_f32(0.2f * nd(rng));
+        std::vector<uint16_t> lin_k((size_t) (hi - lo) * NKV * HD), lin_v(lin_k.size());
+        for (int64_t p = lo; p < hi; ++p) {
+            const int64_t slot = p % cap, li = p - lo;
+            std::copy_n(&ring_k[(size_t) slot * NKV * HD], NKV * HD, &lin_k[(size_t) li * NKV * HD]);
+            std::copy_n(&ring_v[(size_t) slot * NKV * HD], NKV * HD, &lin_v[(size_t) li * NKV * HD]);
+        }
+        std::vector<float> q((size_t) pt * NH * HD);
+        for (auto& x : q) x = 0.1f * nd(rng);
+        std::vector<double> want((size_t) pt * NH * HD);
+        ref_attn(q.data(), lin_k, lin_v, ppos - lo, pt, win, want.data());
+        float *dq = dev<float>(q.size()), *dout = dev<float>(q.size()), *dscr = dev<float>(gqa_decode_scratch_floats(cap, 8, NH, HD));
+        uint16_t *dk = dev<uint16_t>(ring_k.size()), *dv = dev<uint16_t>(ring_v.size());
+        up(dq, q); up(dk, ring_k); up(dv, ring_v);
+        gqa_prompt_attn(dq, dk, dv, NH, NKV, ppos, pt, dout, nullptr, KvInt8{}, nullptr, 0, KvFar{}, HD, win, cap);
+        ck(cudaDeviceSynchronize(), "sync");
+        std::vector<float> out(q.size());
+        down(dout, out);
+        Err ep;
+        for (size_t i = 0; i < out.size(); ++i) ep.add(out[i], want[i]);
+        const bool pok = ep.abs < 5e-3;
+        std::printf("muse_glimmer prompt ring cap 512 window 256: abs %.3g rel %.3g -> %s\n", ep.abs, ep.rel, pok ? "ok" : "FAILED");
+        if (!pok) ++fails;
+        // decode three rows past cap: single-row outputs are the prompt rows' (same K/V, position, window)
+        float* dout_d = dev<float>((size_t) 8 * NH * HD);
+        gqa_decode_attn(dq, dk, dv, NH, NKV, ppos, 8, dscr, cap, dout_d, nullptr, nullptr, KvInt8{}, nullptr, nullptr, KvFar{},
+                        nullptr, HD, win);
+        ck(cudaDeviceSynchronize(), "sync");
+        std::vector<float> dec((size_t) 8 * NH * HD);
+        down(dout_d, dec);
+        Err ed;
+        for (size_t i = 0; i < dec.size(); ++i) ed.add(dec[i], want[i]);
+        const bool dok = ed.abs < 5e-3;
+        std::printf("muse_glimmer decode ring cap 512 window 256: abs %.3g rel %.3g -> %s\n", ed.abs, ed.rel, dok ? "ok" : "FAILED");
+        if (!dok) ++fails;
+        cudaFree(dq); cudaFree(dout); cudaFree(dscr); cudaFree(dk); cudaFree(dv); cudaFree(dout_d);
+    }
+
     // ---- the attention gate on its own projection, the logits' scale and softcap, the weightless norm
     {
         const int64_t n = NH * HD * 3;

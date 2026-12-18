@@ -120,6 +120,9 @@ struct Geometry {
     float logit_softcap = 0.0f;      ///< cap * tanh(y * output_mult / cap) on the logits (0: none)
     bool embed_norm = false;         ///< a weightless RMS norm on the token embedding rows (eps)
     std::vector<Mixer> kinds;
+    /// Per layer sliding window (0: full attention; empty: no layer has one). A sliding-window layer whose cache would
+    /// exceed the model's context keeps a ring of window + kChunk cells when the cache format allows it.
+    std::vector<int> windows;
     int64_t context_length = 0;          ///< the longest context the model supports
     int gdn_layers() const;
     int attn_layers() const;
@@ -262,6 +265,12 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv 
                        int le = 0);
 /// Device bytes one session's cells and recurrent state take in layer `il`.
 uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident);
+/// Cells of layer `il` in the cache: max_context for a full layer, min(max_context, window + kChunk) for a sliding-window
+/// layer with an fp16 cache and no K/V streaming (ring disabled for quantized or streamed caches).
+int64_t kv_layer_cap(int64_t max_context, int window, int kv, int64_t kv_resident);
+/// The KV pool's cache ranges: the full layers' per-cell bytes and the sliding rings' (one shared ring capacity).
+bool pool_ranges(const Geometry& g, const Options& o, std::vector<uint64_t>& full, std::vector<uint64_t>& ring,
+                 int64_t& ring_cap);
 /// Page-locked host bytes one session's streamed K/V takes (0 without streaming).
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
 /// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads

@@ -327,7 +327,7 @@ static inline void rec_wait(Model& m, cudaStream_t s) {
 // the drafter's fp16 cache: its cells' stride (a pooled session's range)
 static inline kernels::KvInt8 mtp_cells(const SessionState& st) {
     kernels::KvInt8 q;
-    q.cs = st.pooled.stride();
+    q.cs = st.mtp_cs;
     return q;
 }
 
@@ -346,13 +346,14 @@ static inline void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc
         prod(m, L.attn_gate, gq, b.ag, T, s);
     }
     const kernels::RopeSpec rope = layer_rope(g, L);
+    const int64_t cap = kv_layer_cap(m.o.max_context, L.window, m.o.kv_format(), m.o.kv_resident);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
-                             pos, s, g.head_dim, fused_gate, 0, b.pos0, q8, far_kv);
+                             pos, s, g.head_dim, fused_gate, cap, b.pos0, q8, far_kv);
     // K8V5 stores V rotated: the merge cannot gate, so the output is rotated back here and the gate runs in the epilogue.
     // The MTP drafter's own cache is fp16 and takes no part in this.
     const bool k5 = q8.k8v5;
     const bool epi_gate = fused_gate && on_wg(L.o.type) && !k5;
-    kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, epi_gate ? nullptr : b.ao, s, b.pos0,
+    kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, cap, epi_gate ? nullptr : b.ao, s, b.pos0,
                              q8, epi_gate ? b.qfull : nullptr, epi_gate ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask,
                              g.head_dim, L.window);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
@@ -605,6 +606,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, AQ = g.n_head * g.head_dim, HD = g.head_dim;
+    const int64_t cap = kv_layer_cap(m.o.max_context, L.window, m.o.kv_format(), m.o.kv_resident);
     const bool fused_gate = L.attn_gate.type < 0;
     const kernels::RopeSpec rope = layer_rope(g, L);
     const bool sep_nvfp4 = !fused_gate && L.attn_gate.type == kTypeNvfp4Planes;
@@ -630,7 +632,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
                 product(L.v, b.v);
             }
             kernels::attn_qk_prepare_bf16(nullptr, bf(b.k), bf(b.v), nullptr, L.k_norm, g.eps, rope, b.pos, T, 0, g.n_kv, nullptr,
-                                          pos, s, q8, kc, vc, far_kv, HD, false);
+                                          pos, s, q8, kc, vc, far_kv, HD, false, cap);
             return;
         }
         if (f8) {
@@ -643,7 +645,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
             if (!fused_gate) product_bf(L.attn_gate, bf(b.ag));
         }
         kernels::attn_qk_prepare_bf16(bf(b.qfull), bf(b.k), bf(b.v), L.q_norm, L.k_norm, g.eps, rope, b.pos, T, g.n_head, g.n_kv,
-                                      bf(b.qo), pos, s, q8, kc, vc, far_kv, HD, fused_gate);
+                                      bf(b.qo), pos, s, q8, kc, vc, far_kv, HD, fused_gate, cap);
         const kernels::KvFar read = stage_far(m, far_kv, pos, T, s);
         const size_t split = kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits);
         uint8_t* e4 = (uint8_t*) b.xq;
@@ -656,13 +658,13 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
             else kernels::attn_gate_bf16(bf(b.ao), bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
         } else if (fused_gate) {   // an fp16 cache's prompt kernel reads FP32 queries (the gate's BF16 rows reuse their buffer)
             kernels::to_f32(bf(b.qo), b.ag, (int64_t) T * AQ, s);
-            kernels::gqa_prompt_attn(b.ag, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read, HD, L.window);
+            kernels::gqa_prompt_attn(b.ag, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read, HD, L.window, cap);
             if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
             if (f8) kernels::attn_gate_e4m3(b.ao, bf(b.qfull), T, g.n_head, e4, e4s, s);
             else kernels::attn_gate_bf16(b.ao, bf(b.qfull), T, g.n_head, bf(b.ag), b.hmax, s);
         } else {   // a separate gate: FP32 queries in b.qfull, the gate's BF16 rows in b.ag
             kernels::to_f32(bf(b.qo), b.qfull, (int64_t) T * AQ, s);
-            kernels::gqa_prompt_attn(b.qfull, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read, HD, L.window);
+            kernels::gqa_prompt_attn(b.qfull, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, q8, b.attn_split, split, read, HD, L.window, cap);
             kernels::attn_gate_sep_bf16(b.ao, bf(b.ag), T, AQ, bf(b.ag), b.hmax, s);
         }
         if (f8) {
@@ -693,7 +695,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
         if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
         gemm(m, L.v, b.v, T, s);
         kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
-                                 HD, false, 0, nullptr, q8, far_kv);
+                                 HD, false, cap, nullptr, q8, far_kv);
         return;
     }
     chunk_act(m, b.xn, L.q.type, H, T, s);
@@ -708,10 +710,10 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
         if (const float* sc = post_scale(L.attn_gate)) kernels::scale_values(b.ag, sc, (int64_t) T * AQ, s);
     }
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
-                             pos, s, HD, fused_gate, 0, nullptr, q8, far_kv);
+                             pos, s, HD, fused_gate, cap, nullptr, q8, far_kv);
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
                              kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s), HD,
-                             L.window);
+                             L.window, cap);
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     if (fused_gate) kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
     else kernels::attn_gate_sep(b.ao, b.ag, b.ag, (int64_t) T * AQ, s);
@@ -960,14 +962,15 @@ static inline void batch_attn(Model& m, const Layer& L, int ai, int rows, int to
     const kernels::AttnSegKv* kv = mtp ? b.attn_kv : (b.attn_kv + ai);
     const int kv_stride = mtp ? 1 : m.n_attn;
     const kernels::RopeSpec rope = layer_rope(g, L);
+    const int64_t cap = kv_layer_cap(m.o.max_context, L.window, m.o.kv_format(), m.o.kv_resident);
     kernels::attn_qk_prepare_segs_dev(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, rows, g.n_head, g.n_kv,
-                                      b.qo, meta, kv, kv_stride, s, g.head_dim, fused_gate);
+                                      b.qo, meta, kv, kv_stride, s, g.head_dim, fused_gate, cap);
     const bool k5 = !mtp && m.o.kv_k8v5;   // the MTP drafter's own cache is fp16
     const bool i8 = !mtp && m.o.kv_quantized();
     const bool f4 = i8 && m.o.kv_fp4;
     const bool epi_gate = fused_gate && on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn_segs_dev(b.qo, g.n_head, g.n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, b.attn,
-                                      m.o.max_context, epi_gate ? nullptr : b.ao, s, epi_gate ? b.qfull : nullptr,
+                                      cap, epi_gate ? nullptr : b.ao, s, epi_gate ? b.qfull : nullptr,
                                       epi_gate ? (uint16_t*) b.xq : nullptr, ntl, g.head_dim, L.window);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
     win_attn_out(m, L, rows, s, k5);

@@ -63,6 +63,7 @@ int Geometry::gdn_layers() const { return (int) std::count(kinds.begin(), kinds.
 int Geometry::attn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Attention); }
 
 std::string Geometry::check() const {
+    if (!windows.empty() && (int) windows.size() != n_layers) return "the per-layer windows do not cover the layers";
     if ((int) kinds.size() != n_layers || n_layers <= 0) return "the layer kinds do not cover the layers";
     if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
     if (attn_layers() > 0) {
@@ -208,6 +209,11 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
     return kv_resident > 0 && kv_resident < max_context ? kv_resident : max_context;
 }
 
+int64_t kv_layer_cap(int64_t max_context, int window, int kv, int64_t kv_resident) {
+    if (window <= 0 || kv != 0 || kv_resident != 0) return max_context;
+    return std::min<int64_t>(max_context, (int64_t) window + kChunk);
+}
+
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
     const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
@@ -223,7 +229,10 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
         const uint64_t C = (uint64_t) g.conv_channels();
         return 2 * ((uint64_t) g.gdn_state * g.gdn_v_heads * g.gdn_state + C * 3) * 4;
     }
-    return (uint64_t) resident_cells(max_context, kv_resident) * cell_bytes(g, kv) + 4 * 256;
+    const int window = il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
+    const int64_t cap = kv_layer_cap(max_context, window, kv, kv_resident);
+    const int64_t cells = resident_cells(cap, kv_resident);
+    return (uint64_t) cells * cell_bytes(g, kv) + 4 * 256;
 }
 
 uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv, int64_t kv_resident, int lb, int le) {
@@ -489,10 +498,15 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
 }  // namespace
 
 uint64_t position_bytes(const Geometry& g, const Options& o) {
-    int n_attn = 0;
-    for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il)
-        n_attn += g.kinds[(size_t) il] == Mixer::Attention;
-    return (uint64_t) n_attn * cell_bytes(g, o.kv_format()) + (o.drafter == Drafter::Mtp ? cell_bytes(g, 0) : 0);
+    uint64_t bytes = 0;
+    for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il) {
+        if (g.kinds[(size_t) il] != Mixer::Attention) continue;
+        const int window = il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
+        if (kv_layer_cap(o.max_context, window, o.kv_format(), o.kv_resident) >= o.max_context)
+            bytes += cell_bytes(g, o.kv_format());   // a cache that grows with the context
+    }
+    if (o.drafter == Drafter::Mtp) bytes += cell_bytes(g, 0);
+    return bytes;
 }
 
 uint64_t pool_spare_bytes(const Options& o) { return o.vision ? (3ull << 29) : (1ull << 30); }
@@ -530,35 +544,68 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
 }
 }  // namespace
 
-std::vector<uint64_t> pool_cells(const Geometry& g, const Options& o) {
+namespace {
+void append_layer_cells(const Geometry& g, const Options& o, uint64_t kv_row, std::vector<uint64_t>& per) {
+    if (o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
+    else if (o.kv_quantized())
+        per.insert(per.end(), {kernels::kv_code_bytes(kv_row, o.kv_fp4), kernels::kv_code_bytes(kv_row, o.kv_fp4),
+                               kernels::kv_scale_bytes(kv_row, o.kv_fp4), kernels::kv_scale_bytes(kv_row, o.kv_fp4)});
+    else per.insert(per.end(), {kv_row * 2, kv_row * 2});
+}
+}  // namespace
+
+bool pool_ranges(const Geometry& g, const Options& o, std::vector<uint64_t>& full, std::vector<uint64_t>& ring,
+                 int64_t& ring_cap) {
+    full.clear();
+    ring.clear();
+    ring_cap = 0;
     const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
-    std::vector<uint64_t> per;
     for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il) {
         if (g.kinds[(size_t) il] != Mixer::Attention) continue;
-        if (o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
-        else if (o.kv_quantized())
-            per.insert(per.end(), {kernels::kv_code_bytes(kv_row, o.kv_fp4), kernels::kv_code_bytes(kv_row, o.kv_fp4),
-                                   kernels::kv_scale_bytes(kv_row, o.kv_fp4), kernels::kv_scale_bytes(kv_row, o.kv_fp4)});
-        else per.insert(per.end(), {kv_row * 2, kv_row * 2});
+        const int window = il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
+        const int64_t cap = kv_layer_cap(o.max_context, window, o.kv_format(), o.kv_resident);
+        if (window > 0 && cap < o.max_context) {
+            if (ring_cap != 0 && ring_cap != cap) return false;   // one ring capacity per model
+            ring_cap = cap;
+            append_layer_cells(g, o, kv_row, ring);
+        } else {
+            append_layer_cells(g, o, kv_row, full);
+        }
     }
-    if (o.layer_begin == 0 && o.drafter == Drafter::Mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
-    return per;
+    if (o.layer_begin == 0 && o.drafter == Drafter::Mtp) append_layer_cells(g, o, kv_row, full);
+    return true;
+}
+
+std::vector<uint64_t> pool_cells(const Geometry& g, const Options& o) {
+    std::vector<uint64_t> full, ring;
+    int64_t ring_cap = 0;
+    pool_ranges(g, o, full, ring, ring_cap);
+    full.insert(full.end(), ring.begin(), ring.end());
+    return full;
 }
 
 core::KvFloorShape kv_floor_shape(const Geometry& g, const Options& o, const BlockDrafter& bd, uint64_t gran) {
     const bool head = o.layer_begin == 0, mtp = head && o.drafter == Drafter::Mtp;
-    // the first session's own region (make_session: with the pool its arena is a fixed region of it) and a position's cells
-    // side by side, each cache at a 16-byte offset
+    // the first session's own region (make_session: with the pool its arena is a fixed region of it), the full layers'
+    // cells side by side in a range of the context and the sliding window rings in one range of their ring capacity
     const uint64_t own = session_bytes(g, 0, mtp, o.kv_format(), o.kv_resident, o.layer_begin, o.layer_end) +
                          (head && o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
-    uint64_t stride = 0;
-    for (const uint64_t c : pool_cells(g, o)) stride += (c + 15) & ~(uint64_t) 15;
+    std::vector<uint64_t> full, ring;
+    int64_t ring_cap = 0;
+    pool_ranges(g, o, full, ring, ring_cap);
+    const auto stride = [](const std::vector<uint64_t>& v) {
+        uint64_t n = 0;
+        for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;
+        return n;
+    };
+    const uint64_t full_b = stride(full), ring_b = stride(ring);
     const int64_t ctx = o.max_context;
     core::KvFloorShape s;
     s.plan.slots = std::max(o.sessions, 1);
     s.plan.context = ctx;
-    s.plan.conv = [own, stride, ctx, gran](int64_t p) {
-        return core::kv_pages(own, gran) + core::kv_pages((uint64_t) std::min(p, ctx) * stride, gran);
+    s.plan.conv = [own, full_b, ring_b, ring_cap, ctx, gran](int64_t p) {
+        return core::kv_pages(own, gran) + core::kv_pages((uint64_t) std::min(p, ctx) * full_b, gran) +
+               core::kv_pages((uint64_t) (ring_cap > 0 ? std::min(p, ring_cap) : 0) * ring_b, gran);
     };
     return s;
 }

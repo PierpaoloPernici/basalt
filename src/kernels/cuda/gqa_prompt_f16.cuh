@@ -41,7 +41,7 @@ template <int HD>
 __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
-                                                              int64_t cs, int64_t window) {
+                                                              int64_t cs, int64_t window, int64_t cap) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     constexpr float kScale = PromptScaleLog2<HD>::value;
     PromptSmem16T<HD>& sm = *reinterpret_cast<PromptSmem16T<HD>*>(smem_raw);
@@ -50,7 +50,10 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
     const int kvh = blockIdx.y;
     const int64_t q0 = (int64_t) (gridDim.x - 1 - blockIdx.x) * PB;   // the longest tiles first
     const int64_t last_pos = min(T, q0 + PB) - 1;
-    const int64_t cells = pos0 + last_pos + 1;
+    const int64_t hi_pos = pos0 + last_pos + 1;   // exclusive last key position
+    // a ring's window: only the positions a tile can see are streamed; without a cap the old 0-based sweep stays
+    const int64_t lo_pos = window > 0 && cap > 0 ? max((int64_t) 0, pos0 + q0 - window + 1) : 0;
+    const int64_t span = hi_pos - lo_pos;
     const int g = lane >> 2, tq = lane & 3;
     const int ra = warp * 16 + g, rb = ra + 8;                         // this thread's two rows
     const int64_t pos_a = q0 + ra / G, pos_b = q0 + rb / G;
@@ -70,15 +73,17 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
 #pragma unroll
     for (int n = 0; n < HD / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
     float m_a = kNeg, m_b = kNeg, l_a = 0.0f, l_b = 0.0f;
-    const int n_tiles = (int) ((cells + PBN - 1) / PBN);
+    const int n_tiles = (int) ((span + PBN - 1) / PBN);
 
     for (int ti = 0; ti < n_tiles; ++ti) {
-        const int64_t c0 = (int64_t) ti * PBN;
+        const int64_t c0 = lo_pos + (int64_t) ti * PBN;
         __syncthreads();   // the previous tile is consumed (and the query tile is written)
         for (int i = tid; i < PBN * HD / 8; i += PNW * 32) {
             const int r = i / (HD / 8), c = (i % (HD / 8)) * 8;
-            const bool ok = c0 + r < cells;
-            int64_t cell = ok ? c0 + r : 0;
+            const int64_t pp = c0 + r;
+            const bool ok = pp < hi_pos;
+            int64_t cell = ok ? pp : 0;
+            if (cap > 0) cell %= cap;
             const bool fa = kv_far(far_kv, cell);
             cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
             cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
@@ -108,9 +113,10 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
         for (int n = 0; n < PBN / 8; ++n)
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const int64_t cell = c0 + n * 8 + tq * 2 + (i & 1);
+                const int64_t pp = c0 + n * 8 + tq * 2 + (i & 1);
                 const int64_t pos = i < 2 ? pos_a : pos_b;
-                const bool vis = cell <= pos0 + pos && cell < cells && (window <= 0 || cell > pos0 + pos - window);
+                const int64_t pos_abs = pos0 + pos;
+                const bool vis = pp < hi_pos && pp <= pos_abs && (window <= 0 || pp > pos_abs - window);
                 s[n][i] = vis ? s[n][i] * kScale : kNeg;
                 if (i < 2) mx_a = fmaxf(mx_a, s[n][i]);
                 else mx_b = fmaxf(mx_b, s[n][i]);

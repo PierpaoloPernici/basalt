@@ -47,7 +47,8 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
                      const uint32_t* tree_mask, int head_dim, int64_t window) {
-    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells ||
+    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
+        (window > 0 ? max_cells < window + T - 1 : pos0 + T > max_cells) ||
         (head_dim != 128 && head_dim != 256) || window < 0) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
@@ -81,7 +82,8 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     d.n = n_seg;
     for (int k = 0; k < n_seg; ++k) {
         const GqaSeg& g = segs[k];
-        if (g.T < 1 || g.pos0 + g.T > max_cells || d.row0[k] + g.T > kGqaMaxWindow || g.window < 0) {
+        if (g.T < 1 || (g.window > 0 ? max_cells < g.window + g.T - 1 : g.pos0 + g.T > max_cells) ||
+            d.row0[k] + g.T > kGqaMaxWindow || g.window < 0) {
             basalt::log::error("basalt", "gqa_decode_attn_segs: invalid segment");
             std::exit(1);
         }
@@ -285,7 +287,7 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
 
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
-                     KvFar far_kv, int head_dim, int64_t window) {
+                     KvFar far_kv, int head_dim, int64_t window, int64_t cap) {
     if (T <= 0) return;
     if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4 ||
         (head_dim != 128 && head_dim != 256) || window < 0 || (q8.k && (head_dim != 256 || window > 0))) {
@@ -316,7 +318,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                 raised[dev].store(true, std::memory_order_release);
             }
             prompt_f16_kernel<HD_><<<grid, PNW * 32, (size_t) smem, st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
-                                                                            n_head, n_kv, pos0, T, out, far_kv, q8.cs, window);
+                                                                            n_head, n_kv, pos0, T, out, far_kv, q8.cs, window, cap);
         };
         if (head_dim == 128) run(std::integral_constant<int, 128>{});
         else run(std::integral_constant<int, 256>{});
