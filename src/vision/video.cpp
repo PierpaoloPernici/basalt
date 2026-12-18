@@ -29,7 +29,20 @@ std::vector<int64_t> sample_indices(int64_t total, double src_fps, const VideoOp
     if (total <= 0) return {};
     if (!(src_fps > 0)) src_fps = 24.0;
     // int(total / fps * target): the reference truncates
-    int64_t n = (int64_t) ((double) total / src_fps * o.fps);
+    int64_t n = (int64_t) ((double) total * o.fps / src_fps);
+    if (o.truncate_sampling) {
+        // Muse Glimmer's sample_frames: down to an even count at least 2 (the last frame paired with itself), linspace
+        // cast to int64 (truncating)
+        n = std::min<int64_t>({n, (int64_t) o.max_frames, total});
+        n = std::max<int64_t>(2, (n / 2) * 2);
+        n = std::min(n, total);
+        std::vector<int64_t> idx((size_t) n);
+        if (n == 1) { idx[0] = 0; return idx; }
+        const double step = (double) (total - 1) / (double) (n - 1);
+        for (int64_t i = 0; i < n; ++i)
+            idx[(size_t) i] = i == n - 1 ? total - 1 : (int64_t) ((double) i * step);
+        return idx;
+    }
     n = std::min<int64_t>({std::max<int64_t>(n, o.min_frames), o.max_frames, total});
     std::vector<int64_t> idx((size_t) n);
     if (n == 1) { idx[0] = 0; return idx; }
@@ -81,11 +94,15 @@ Size fit_video(int frames, int w, int h, const VideoOptions& o) {
     return {(int) wb, (int) hb};
 }
 
-std::vector<double> group_times(const std::vector<int64_t>& indices, double src_fps) {
+std::vector<double> group_times(const std::vector<int64_t>& indices, double src_fps, bool first_frame) {
     if (!(src_fps > 0)) src_fps = 24.0;
+    std::vector<double> out;
+    if (first_frame) {
+        for (size_t i = 0; i < indices.size(); i += 2) out.push_back((double) indices[i] / src_fps);
+        return out;
+    }
     std::vector<int64_t> idx = indices;
     if (idx.size() % 2 != 0) idx.push_back(idx.back());
-    std::vector<double> out;
     for (size_t i = 0; i + 1 < idx.size(); i += 2) {
         const double a = (double) idx[i] / src_fps, b = (double) idx[i + 1] / src_fps;
         out.push_back((a + b) / 2);
@@ -98,22 +115,33 @@ void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, cons
     const size_t frame = (size_t) canvas.w * canvas.h * 3, row = (size_t) 3 * 2 * P * P;
     out.resize((size_t) groups * gx * gy * row);
     size_t r = 0;
+    auto emit = [&](const uint8_t* const fr[2], int y0, int x0, float* d) {
+        auto px = [&](const uint8_t* f, int c, int ky, int kx) {
+            return ((float) f[((size_t) (y0 + ky) * canvas.w + x0 + kx) * 3 + c] - 127.5f) / 127.5f;
+        };
+        if (g.temporal_outer)
+            for (int k = 0; k < 2; ++k)
+                for (int c = 0; c < 3; ++c)
+                    for (int ky = 0; ky < P; ++ky)
+                        for (int kx = 0; kx < P; ++kx) *d++ = px(fr[k], c, ky, kx);
+        else
+            for (int c = 0; c < 3; ++c)
+                for (int k = 0; k < 2; ++k)
+                    for (int ky = 0; ky < P; ++ky)
+                        for (int kx = 0; kx < P; ++kx) *d++ = px(fr[k], c, ky, kx);
+    };
     for (int t = 0; t < groups; ++t) {
         const uint8_t* fr[2] = {&frames[(size_t) (2 * t) * frame], &frames[(size_t) std::min(2 * t + 1, n - 1) * frame]};
-        for (int yb = 0; yb < gy; yb += m)
-            for (int xb = 0; xb < gx; xb += m)
-                for (int dy = 0; dy < m; ++dy)
-                    for (int dx = 0; dx < m; ++dx, ++r) {
-                        float* d = &out[r * row];
-                        const int y0 = (yb + dy) * P, x0 = (xb + dx) * P;
-                        for (int c = 0; c < 3; ++c)
-                            for (int k = 0; k < 2; ++k)
-                                for (int ky = 0; ky < P; ++ky) {
-                                    const uint8_t* s = fr[k] + ((size_t) (y0 + ky) * canvas.w + x0) * 3 + c;
-                                    for (int kx = 0; kx < P; ++kx)
-                                        *d++ = ((float) s[(size_t) kx * 3] - 127.5f) / 127.5f;
-                                }
-                    }
+        if (g.raster) {
+            for (int y = 0; y < gy; ++y)
+                for (int x = 0; x < gx; ++x, ++r) emit(fr, y * P, x * P, &out[r * row]);
+        } else {
+            for (int yb = 0; yb < gy; yb += m)
+                for (int xb = 0; xb < gx; xb += m)
+                    for (int dy = 0; dy < m; ++dy)
+                        for (int dx = 0; dx < m; ++dx, ++r)
+                            emit(fr, (yb + dy) * P, (xb + dx) * P, &out[r * row]);
+        }
     }
 }
 
@@ -161,7 +189,10 @@ bool parse_encv(const std::string& line, std::string& video, std::string& output
         if (v.empty() || end == nullptr || *end != 0 || !(x > 0)) { err = "ENCV: " + words[i] + " is not a positive number"; return false; }
         if (k == "fps" && x <= 60) o.fps = x;
         else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 768) o.max_frames = (int) x;
-        else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) o.max_tokens = (int) x;
+        else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) {
+            o.max_tokens = (int) x;
+            if (o.ratio_resize) o.max_frame_tokens = (int) x;   // a per-frame budget in the ratio-resize path
+        }
         else { err = "ENCV: " + words[i] + " is not a known option in range"; return false; }
     }
     return true;
@@ -590,7 +621,8 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             out.decoder = ff::field<int>(rd.frm, ff::kFrameFormat) == a.pix_fmt_cuda ? "nvdec"
                         : o.gpu < 0 ? "cpu"
                         : "cpu, " + (rd.nvdec_why.empty() ? std::string("NVDEC refused the stream") : rd.nvdec_why);
-            out.canvas = fit_video((int) n, w, h, o);
+            out.canvas = o.ratio_resize ? fit_size_ratio(w, h, o.patch, o.merge, o.max_frame_tokens)
+                                        : fit_video((int) n, w, h, o);
             if (out.canvas.w == 0) { err = "the video's frames are " + std::to_string(w) + "x" + std::to_string(h) + ", too narrow"; break; }
             if (n * out.canvas.w * (int64_t) out.canvas.h > o.max_held_pixels) {
                 err = "the video's sampled frames would hold " + std::to_string((long long) (n * out.canvas.w * (int64_t) out.canvas.h >> 20)) +

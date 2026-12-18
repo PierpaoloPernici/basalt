@@ -100,6 +100,19 @@ public:
     Result prefill_chunk(const model::PrefillRequest& r) override;
 
     bool reads_patches() const override { return m_.encoder != nullptr && m_.o.vision_video; }
+    model::VideoSpec video_spec() const override {
+        model::VideoSpec v;
+        v.patch = m_.o.vision_patch;
+        v.merge = m_.o.vision_merge;
+        v.max_frame_tokens = m_.o.vision_video_max_tokens;
+        v.max_frames = m_.o.vision_video_max_frames;
+        v.ratio_resize = m_.o.vision_video_ratio_resize;
+        v.truncate_sampling = m_.o.vision_video_truncate;
+        v.temporal_outer = m_.o.vision_video_temporal_outer;
+        v.raster_patches = m_.o.vision_video_raster;
+        v.first_frame_timestamps = m_.o.vision_video_first_frame_ts;
+        return v;
+    }
     Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     Result encode_picture(const vision::Image& img, int tokens, std::vector<float>& rows);

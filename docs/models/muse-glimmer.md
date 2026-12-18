@@ -3,8 +3,7 @@
 Meta's **Muse Glimmer 1.5 30B** ([Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), Apache-2.0): a
 dense 30B multimodal model (text, image and video) with quantization-aware-trained NVFP4 weights and an optional
 DFlash-2 assistant drafter. The text model, the DFlash-2 drafter, the Atem serve dialect and the vision tower
-(`vision/mmproj`, projector `muse_glimmerv`) run on one card. Images work with `--vision dynamic`; video is not ported
-yet (`--vision dynamic` still reports video off).
+(`vision/mmproj`, projector `muse_glimmerv`) run on one card, for images and video.
 
 ## Pack
 
@@ -61,8 +60,11 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
 - Drafter: the pack's DFlash-2 block drafts with `--spec 16` (15 drafts and the anchor); `--spec 0` turns it off.
 - Images: `--vision dynamic` (or a GPU number) starts the in-engine encoder. An image is resized to its aspect-ratio
   patch grid (28-pixel merged cells, at most 4,096 merged tokens) and encoded on the card by the 50-layer vision tower;
-  the text model then reads its rows at the `<|patch|>` positions. Video (`<|video|>`, `<|vid_start|>`, ...) is not
-  ported yet.
+  the text model then reads its rows at the `<|patch|>` positions.
+- Video: `--vision dynamic` decodes/samples at 2 fps (up to 600 frames, even count rounded down), resizes each frame
+  to its aspect-ratio canvas under 256 merged tokens, cuts frames into two-frame temporal groups, encodes each group
+  with both temporal taps and emits the `<|video|>` pad rows with one `Time: X.Xs` per group (the first frame's time).
+  `--video-max-tokens` overrides the per-frame merged-token budget.
 - Known limit: multi-GPU is not wired yet (`--gpu-mode` has no mode on this model).
 
 ## Verification
@@ -78,7 +80,10 @@ The vision tower was checked against a NumPy reference built from the pack's `vi
 position-embedding + patch rows match to 1e-6 and early layers to the BF16/FP16 rounding of the stack (cosine
 > 0.999998); a 476 x 28 picture crosses two 32-patch windows and shows the same agreement (window ordering, partial
 window segments and the non-square position interpolation). The live server with `--vision dynamic` answers image
-requests (a 64 x 64 four-quadrant picture is read as red, green, blue, yellow top-left to bottom-right).
+requests (a 64 x 64 four-quadrant picture is read as red, green, blue, yellow top-left to bottom-right) and video
+requests (`tests/data/video/synth.mp4` encodes two two-frame groups; a 56 x 56 still looped as a video gives exactly the
+image path's rows, max difference 0). `tests/vision/video_test` checks the Muse sampling, 28-pixel ratio frame sizing,
+temporal-outer raster patch layout and first-frame timestamps.
 
 ## Reference
 

@@ -114,6 +114,9 @@ void launch_pool_finish(const float* x, const float* bias, const float* scale, _
 /// raster patch is `idx[w]` (py * gx + px), from the w-pixel-wide picture `rgb`; both temporal taps are the still frame.
 void launch_muse_patch_rows(const uint8_t* rgb, int w, int gx, int gy, int patch, const int32_t* idx, __nv_bfloat16* rows,
                             int r0, int count, cudaStream_t s);
+/// rows[w] (bf16) for window-order row w = r0 + blockIdx.x from the pre-normalised float patch rows [n][1176] in raster
+/// order `src` (idx[w] selects the source row).
+void launch_muse_patch_rows_f32(const float* src, const int32_t* idx, __nv_bfloat16* rows, int r0, int count, cudaStream_t s);
 /// x[w] += the 32 x 32 position table bilinearly resampled (align_corners false, zero padding) at the reference's
 /// (row = idx[w] / gy, col = idx[w] % gy) coordinate on the gx x gy grid; n rows of 1536.
 void launch_muse_embed(float* x, const float* pos_table, int n, int gx, int gy, const int32_t* idx, cudaStream_t s);

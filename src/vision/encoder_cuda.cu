@@ -813,7 +813,8 @@ struct CudaEncoder::Impl {
     void* own = nullptr;   // the arena `init` allocated
 
     bool run(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap) {
-        if (cls || pool || muse) { fail("this projector reads a picture, not patch rows"); return false; }
+        if (muse) return run_muse_patches(patches, canvas, out, tap);
+        if (cls || pool) { fail("this projector reads a picture, not patch rows"); return false; }
         if (!arena || nmax <= 0 || canvas.w <= 0 || canvas.h <= 0) {
             fail("image outside the sized range");
             return false;
@@ -968,24 +969,13 @@ struct CudaEncoder::Impl {
         if (tap) tap("out", out.data(), out.size());
         return true;
     }
-    // The Muse Glimmer tower on a picture resized to whole 28-pixel cells (14-pixel patches, merge 2): patch rows in
-    // window order, 50 layers (window attention over 32 x 32 patches on 3 of 4, full on the rest and the last), pixel
-    // shuffle 2, the GELU adapter, the input projection and the weightless RMS norm.
-    bool run_muse(const Image& img, std::vector<float>& out, const TapFn& tap) {
-        if (!arena || nmax <= 0 || img.w <= 0 || img.h <= 0 || img.rgb.size() != (size_t) img.w * (size_t) img.h * 3) {
-            fail("image outside the sized range");
-            return false;
-        }
-        const int patch = muse_patch, gx = img.w / patch, gy = img.h / patch;
-        if (img.w % patch || img.h % patch || gx <= 0 || gy <= 0 || (gx & 1) || (gy & 1)) {
-            fail("image outside the sized range");
-            return false;
-        }
-        const int n = gx * gy, m = n / 4;
-        if (n > nmax) { fail("image outside the sized range"); return false; }
-        std::vector<int32_t> winidx;
+    // The Muse Glimmer tower: 14-pixel patches with two temporal taps, 1536 wide, 16 heads of 96, window attention over
+    // 32 x 32 patches on 3 of 4 layers, full attention on every fourth layer and the last, axial 2D RoPE, a 32 x 32
+    // position table, pixel shuffle 2, the 2-layer erf-GELU adapter, the input projection and the weightless RMS norm.
+    bool muse_windows(int gx, int gy, int n, std::vector<int32_t>& winidx, std::vector<std::pair<int, int>>& se_w) const {
+        winidx.clear();
+        se_w.clear();
         winidx.reserve((size_t) n);
-        std::vector<std::pair<int, int>> se_w;
         const int win = muse_win > 0 ? muse_win : 32;
         const int nwh = (gy + win - 1) / win, nww = (gx + win - 1) / win;
         for (int wy = 0; wy < nwh; ++wy)
@@ -995,7 +985,16 @@ struct CudaEncoder::Impl {
                     for (int px = wx * win; px < std::min(gx, (wx + 1) * win); ++px) winidx.push_back(py * gx + px);
                 if ((int) winidx.size() > start) se_w.push_back({start, (int) winidx.size()});
             }
-        const std::pair<int, int> se_full = {0, n};
+        return (int) winidx.size() == n;
+    }
+
+    // The layers and the rest of the tower once x holds the patch embeddings in window order (and idx is on the card).
+    bool run_muse_tail(int n, int gx, int gy, const TapFn& tap, std::vector<float>& out) {
+        const int m = n / 4;
+        std::pair<int, int> se_full = {0, n};
+        std::vector<int32_t> winidx;
+        std::vector<std::pair<int, int>> se_w;
+        if (!muse_windows(gx, gy, n, winidx, se_w)) { fail("unexpected image grid"); return false; }
         const basalt::core::OnDevice od(device);
         StreamSyncOnFail guard{stream};
         auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
@@ -1011,15 +1010,7 @@ struct CudaEncoder::Impl {
             tap(name, hb.data(), count);
             return true;
         };
-        const uint8_t* d_img = (const uint8_t*) d_patches;
-        CK(cudaMemcpyAsync(d_patches, img.rgb.data(), img.rgb.size(), cudaMemcpyHostToDevice, stream));
-        CK(cudaMemcpyAsync(idx, winidx.data(), winidx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         const int C = std::min(n, 1024);
-        for (int r0 = 0; r0 < n; r0 += C) {
-            const int c = std::min(C, n - r0);
-            launch_muse_patch_rows(d_img, img.w, gx, gy, patch, idx, aux, r0, c, stream);
-            if (!gemm_bf16(aux, wpatch16, x + (size_t) r0 * ME, c, ME, 2 * 3 * 14 * 14)) return false;
-        }
         launch_muse_embed(x, pos, n, gx, gy, idx, stream);
         launch_muse_rope(rope, n, gx, idx, stream);
         if (!host_tap("embed", x, (size_t) n * ME, false)) return false;
@@ -1074,6 +1065,59 @@ struct CudaEncoder::Impl {
         guard.ok = true;
         if (tap) tap("out", out.data(), out.size());
         return true;
+    }
+
+    bool run_muse(const Image& img, std::vector<float>& out, const TapFn& tap) {
+        if (!arena || nmax <= 0 || img.w <= 0 || img.h <= 0 || img.rgb.size() != (size_t) img.w * (size_t) img.h * 3) {
+            fail("image outside the sized range");
+            return false;
+        }
+        const int patch = muse_patch, gx = img.w / patch, gy = img.h / patch;
+        if (img.w % patch || img.h % patch || gx <= 0 || gy <= 0 || (gx & 1) || (gy & 1)) {
+            fail("image outside the sized range");
+            return false;
+        }
+        const int n = gx * gy;
+        if (n > nmax) { fail("image outside the sized range"); return false; }
+        std::vector<int32_t> winidx;
+        std::vector<std::pair<int, int>> se_w;
+        muse_windows(gx, gy, n, winidx, se_w);
+        const uint8_t* d_img = (const uint8_t*) d_patches;
+        CK(cudaMemcpyAsync(d_patches, img.rgb.data(), img.rgb.size(), cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(idx, winidx.data(), winidx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        const int C = std::min(n, 1024);
+        for (int r0 = 0; r0 < n; r0 += C) {
+            const int c = std::min(C, n - r0);
+            launch_muse_patch_rows(d_img, img.w, gx, gy, patch, idx, aux, r0, c, stream);
+            if (!gemm_bf16(aux, wpatch16, x + (size_t) r0 * ME, c, ME, 2 * 3 * 14 * 14)) return false;
+        }
+        return run_muse_tail(n, gx, gy, tap, out);
+    }
+
+    // One two-frame video group already cut into normalised float patch rows [n][1176] in raster order.
+    bool run_muse_patches(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap) {
+        if (!arena || nmax <= 0 || canvas.w <= 0 || canvas.h <= 0) { fail("image outside the sized range"); return false; }
+        const int patch = muse_patch, gx = canvas.w / patch, gy = canvas.h / patch;
+        if (canvas.w % patch || canvas.h % patch || gx <= 0 || gy <= 0 || (gx & 1) || (gy & 1)) {
+            fail("image outside the sized range");
+            return false;
+        }
+        const int n = gx * gy;
+        constexpr int MPV = 2 * 3 * 14 * 14;
+        if (n > nmax || patches.size() != (size_t) n * MPV) { fail("image outside the sized range"); return false; }
+        std::vector<int32_t> winidx;
+        std::vector<std::pair<int, int>> se_w;
+        muse_windows(gx, gy, n, winidx, se_w);
+        const int C = std::min(n, 1024);
+        float* src = (float*) d_patches;
+        CK(cudaMemcpyAsync(d_patches, patches.data(), patches.size() * 4, cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(idx, winidx.data(), winidx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        for (int r0 = 0; r0 < n; r0 += C) {
+            const int c = std::min(C, n - r0);
+            launch_muse_patch_rows_f32(src, idx, aux, r0, c, stream);
+            if (!gemm_bf16(aux, wpatch16, x + (size_t) r0 * ME, c, ME, MPV)) return false;
+        }
+        return run_muse_tail(n, gx, gy, tap, out);
     }
 
     // The pooled tower on a picture of whole cells: its bytes go to the device, which cuts them into bf16 patch rows in pool

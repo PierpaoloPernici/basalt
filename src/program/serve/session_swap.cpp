@@ -224,8 +224,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     };
     if (video) {
         std::string vpath, opath;
+        const basalt::model::VideoSpec spec = session().video_spec();
+        basalt::vision::Geometry geo;
+        geo.patch = spec.patch; geo.merge = spec.merge; geo.min_tokens = 0; geo.max_tokens = spec.max_frame_tokens;
+        geo.temporal_outer = spec.temporal_outer; geo.raster = spec.raster_patches;
         basalt::vision::VideoOptions vo;
-        const basalt::vision::Geometry geo;
+        vo.fps = spec.fps;
+        vo.min_frames = spec.min_frames;
+        vo.max_frames = spec.max_frames;
+        vo.ratio_resize = spec.ratio_resize;
+        vo.truncate_sampling = spec.truncate_sampling;
+        vo.patch = spec.patch; vo.merge = spec.merge; vo.max_frame_tokens = spec.max_frame_tokens;
+        vo.temporal_outer = spec.temporal_outer; vo.raster_patches = spec.raster_patches;
+        vo.first_frame_timestamps = spec.first_frame_timestamps;
         vo.group_tokens = geo.max_tokens;
         basalt::vision::Video v;
         const auto te = Clock::now();
@@ -236,7 +247,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             std::vector<float> patches, rows;
             basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
             std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
-            const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
+            const int f = geo.patch * geo.merge;
+            const int groups = v.groups(), nx = v.canvas.w / f, ny = v.canvas.h / f;
             if (groups <= 0) {
                 fail = "video has no frames";
             } else {
@@ -254,7 +266,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 if (fail.empty())
                     replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
                                       std::to_string(ms_since(te)) + " " +
-                                      basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps)));
+                                      basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps,
+                                                                                            vo.first_frame_timestamps)));
             }
         }
     } else {

@@ -189,6 +189,19 @@ struct PrefillRequest : PrefillCallbacks {
     int n_images = 0;                    ///< count of image blocks in `images`
 };
 
+/// How the shared video path preprocesses groups for this model's encoder (patch/merge geometry, frame resizing rule,
+/// sampling and patch layout). The defaults are the Qwen3-VL style tower's.
+struct VideoSpec {
+    int patch = 16, merge = 2, max_frame_tokens = 4096;
+    double fps = 2.0;
+    int min_frames = 4, max_frames = 768;
+    bool ratio_resize = false;        ///< per-frame aspect-ratio patch grid (smart_resize) under max_frame_tokens
+    bool truncate_sampling = false;   ///< linspace sample indices truncated (not rounded), frame count forced even
+    bool temporal_outer = false;      ///< patch row layout (temporal, channel, row, col), else (channel, temporal, ...)
+    bool raster_patches = false;      ///< patch rows in raster order (not 2x2 merge order)
+    bool first_frame_timestamps = false;  ///< one prompt time per pair: the pair's first frame (not the mean)
+};
+
 /// Model-owned per-conversation state (recurrent state, KV, windows).
 class ModelSession {
 public:
@@ -514,6 +527,7 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_patches() const { return false; }
+    virtual VideoSpec video_spec() const { return {}; }
     /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };

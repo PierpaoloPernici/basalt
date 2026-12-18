@@ -26,6 +26,12 @@ struct VideoOptions {
     int64_t max_source_frames = 100000;   ///< pixels, and the pixels of the sampled frames held at their canvas
     int64_t max_frame_pixels = 64ll << 20;
     int64_t max_held_pixels = 256ll << 20;
+    bool ratio_resize = false;         ///< fit each frame by aspect-ratio patch grid (smart_resize) instead of volume
+    int patch = 16, merge = 2, max_frame_tokens = 4096;   ///< geometry and per-frame token cap for ratio_resize
+    bool truncate_sampling = false;    ///< sample indices cast from linspace (truncating), frame count forced even
+    bool temporal_outer = false;       ///< patch rows (temporal, channel, row, col), else (channel, temporal, ...)
+    bool raster_patches = false;       ///< patch rows in raster order, not 2x2 merge order
+    bool first_frame_timestamps = false;  ///< one prompt time per pair: the pair's first frame (not the mean)
     int gpu = -1;                      ///< the CUDA device NVDEC decodes on; -1: decode on the CPU
     void* cuda_context = nullptr;      ///< the caller's CUDA context on `gpu` (a CUcontext) for FFmpeg to share
     int64_t gpu_spare = -1;            ///< device bytes NVDEC may take (-1: no limit); a larger stream decodes on the CPU
@@ -40,7 +46,7 @@ std::vector<int64_t> sample_indices(int64_t total, double src_fps, const VideoOp
 Size fit_video(int frames, int w, int h, const VideoOptions& o);
 
 /// Each group's time in seconds: the mean of its two frames' `index / fps`, the last index repeated for an odd count.
-std::vector<double> group_times(const std::vector<int64_t>& indices, double src_fps);
+std::vector<double> group_times(const std::vector<int64_t>& indices, double src_fps, bool first_frame = false);
 
 /// `frames` (n frames of the canvas, RGB) as patch rows, group after group: each group's [gx * gy][1536] rows in merge
 /// order, each row (channel, frame of the pair, row, column) normalised to [-1, 1]. An odd last frame is paired with

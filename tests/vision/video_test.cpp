@@ -92,6 +92,27 @@ void rules() {
     check(p[0] == px(0, 0, 0, 0) && p[256] == px(1, 0, 0, 0) && p[512] == px(0, 0, 0, 1) && p[1536 + 17] == px(0, 1, 17, 0),
           "row order: channel, then frame, then pixel; then the next patch in merge order");
     check(p[(size_t) 4 * 1536] == px(2, 0, 0, 0) && p[(size_t) 4 * 1536 + 256] == px(2, 0, 0, 0), "the odd last frame is repeated");
+    // Muse Glimmer's video rules: truncating even sampling, aspect-ratio frame canvas, temporal-outer raster patches
+    VideoOptions mo;
+    mo.truncate_sampling = true;
+    mo.max_frames = 600;
+    check(join(sample_indices(25, 10.0, mo)) == "0,8,16,24", "25 frames at 10 fps sample 4 (truncating linspace)");
+    const Size mz = fit_size_ratio(96, 64, 14, 2, 256);
+    check(mz.w == 84 && mz.h == 56, "96x64 fits an 84x56 canvas (28-pixel cells, at most 256 tokens)");
+    check(group_times({0, 8, 16, 24}, 10.0, true)[0] == 0.0 && group_times({0, 8, 16, 24}, 10.0, true)[1] == 1.6,
+          "Muse times are the pair's first frame");
+    Geometry mg;
+    mg.patch = 14; mg.merge = 2; mg.temporal_outer = true; mg.raster = true;
+    const Size mc{56, 28};
+    std::vector<uint8_t> mfr((size_t) 2 * 56 * 28 * 3);
+    for (size_t i = 0; i < mfr.size(); ++i) mfr[i] = (uint8_t) (i * 13 % 253);
+    std::vector<float> mp;
+    patchify_video(mfr, 2, mc, mg, mp);
+    check(mp.size() == (size_t) 8 * 1176, "2 frames of 56x28 make 8 patches of 1176 values");
+    auto mpx = [&](int f, int y, int x, int ch) { return ((float) mfr[(size_t) f * 56 * 28 * 3 + ((size_t) y * 56 + x) * 3 + ch] - 127.5f) / 127.5f; };
+    check(mp[0] == mpx(0, 0, 0, 0) && mp[196] == mpx(0, 0, 0, 1) && mp[588] == mpx(1, 0, 0, 0),
+          "temporal-outer layout: frame, channel, row, column");
+    check(mp[(size_t) 2 * 1176] == mpx(0, 0, 28, 0), "raster patch order");
 }
 
 // Uploads are saved under a name that says nothing of their format, so FFmpeg goes by the content. The clip saved that

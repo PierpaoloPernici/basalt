@@ -183,6 +183,13 @@ struct Options {
     int vision_patch = 16, vision_merge = 2, vision_min_tokens = 64, vision_max_tokens = 4096;
     bool vision_ratio_resize = false;   ///< pick the canvas by aspect-ratio patch grid (not [min,max] rounding)
     bool vision_picture_encoder = false; ///< the encoder reads the resized picture itself (encode_padded), not patch rows
+    int vision_video_max_tokens = 4096;  ///< merged tokens per video frame/group
+    bool vision_video_ratio_resize = false; ///< per-frame smart_resize by patch grid
+    bool vision_video_truncate = false;  ///< video sampling truncation and even frame count
+    bool vision_video_temporal_outer = false; ///< video patch layout (temporal, channel, row, col)
+    bool vision_video_raster = false;    ///< video patch rows in raster order
+    bool vision_video_first_frame_ts = false; ///< video timestamps use the pair's first frame
+    int vision_video_max_frames = 768;   ///< video default frame cap
     std::string arch;                   ///< the architecture name, for messages
 };
 

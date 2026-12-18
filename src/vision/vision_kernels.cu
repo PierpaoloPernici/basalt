@@ -585,6 +585,14 @@ __global__ void muse_patch_rows_k(const uint8_t* rgb, int w, int gx, int gy, int
     }
 }
 
+__global__ void muse_patch_rows_f32_k(const float* src, const int32_t* idx, __nv_bfloat16* rows, int r0) {
+    const int t = r0 + blockIdx.x;
+    const int orig = idx[t];
+    const float* s = src + (size_t) orig * MPV;
+    __nv_bfloat16* dst = rows + (size_t) blockIdx.x * MPV;
+    for (int j = threadIdx.x; j < MPV; j += blockDim.x) dst[j] = __float2bfloat16_rn(s[j]);
+}
+
 __device__ __forceinline__ void muse_hat_taps(int S, int size, int i, int& i0, int& i1, float& w0, float& w1) {
     const float src = ((float) i + 0.5f) * (float) S / (float) size - 0.5f;
     const float fl = floorf(src);
@@ -921,6 +929,9 @@ void launch_pool_finish(const float* x, const float* bias, const float* scale, _
 void launch_muse_patch_rows(const uint8_t* rgb, int w, int gx, int gy, int patch, const int32_t* idx, __nv_bfloat16* rows,
                             int r0, int count, cudaStream_t s) {
     if (count > 0) muse_patch_rows_k<<<count, 256, 0, s>>>(rgb, w, gx, gy, patch, idx, rows, r0);
+}
+void launch_muse_patch_rows_f32(const float* src, const int32_t* idx, __nv_bfloat16* rows, int r0, int count, cudaStream_t s) {
+    if (count > 0) muse_patch_rows_f32_k<<<count, 256, 0, s>>>(src, idx, rows, r0);
 }
 void launch_muse_embed(float* x, const float* pos, int n, int gx, int gy, const int32_t* idx, cudaStream_t s) {
     if (n > 0) muse_embed_k<<<n, 256, 0, s>>>(x, pos, n, gx, gy, idx);

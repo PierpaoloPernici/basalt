@@ -23,6 +23,8 @@ struct Geometry {
     int merge = 2;           ///< patches per merged token side
     int min_tokens = 64;     ///< merged tokens (the Qwen3-VL processors' shortest_edge, 65,536 pixels)
     int max_tokens = 4096;
+    bool temporal_outer = false;   ///< video patch row layout (temporal, channel, row, col) instead of (channel, temporal, ...)
+    bool raster = false;           ///< video patch rows in raster order, not 2x2 merge order
 };
 
 struct Size {

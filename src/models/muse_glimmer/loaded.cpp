@@ -60,7 +60,14 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.vision_max_tokens = 4096;
     o.vision_ratio_resize = true;
     o.vision_picture_encoder = true;
-    o.vision_video = false;   // video groups not ported yet
+    o.vision_video = true;
+    o.vision_video_max_tokens = 256;
+    o.vision_video_ratio_resize = true;
+    o.vision_video_truncate = true;
+    o.vision_video_temporal_outer = true;
+    o.vision_video_raster = true;
+    o.vision_video_first_frame_ts = true;
+    o.vision_video_max_frames = 600;
     (void) kv;   // the adapter accepts fp16 alone (model::check_kv)
     return o;
 }
