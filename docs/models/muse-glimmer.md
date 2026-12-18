@@ -1,0 +1,62 @@
+# Muse Glimmer 1.5 30B
+
+Meta's **Muse Glimmer 1.5 30B** ([Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B), Apache-2.0): a
+dense 30B multimodal model (text, image and video) with quantization-aware-trained NVFP4 weights and an optional
+DFlash-2 assistant drafter. The engine port is in progress: the pack converter and the float reference
+(`tools/muse_glimmer_reference.py`) are in place, the model itself is not loadable yet.
+
+## Pack
+
+Built from Meta's NVFP4 release and its NVFP4 assistant:
+
+```sh
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir ./Muse-Glimmer-1.5-30B-NVFP4
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir ./Muse-Glimmer-1.5-30B-NVFP4-assistant
+python3 tools/convert/convert.py \
+  --checkpoint ./Muse-Glimmer-1.5-30B-NVFP4 \
+  --drafter ./Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --out models/Muse-Glimmer-1.5-30B-NVFP4.basalt \
+  --workers 16
+```
+
+- Projections and the embedding and head: NVFP4 (`NVFP4_PLANES`, the release's E2M1 codes and E4M3 scales, the FP32
+  tensor scale as `<name>.scale`). The embedding and head rows are zero-padded to 202,112 (vocabulary 202,048). The
+  calibrated W4A4 activation scales are left out: decode never runs 4-bit activations.
+- Centered RMS norms: F32 with the "+1" folded in. The final norm: F32 as stored.
+- Vision tower (`vision/mmproj`, projector `muse_glimmerv`): the release's MXFP8 and NVFP4 matrices decoded to BF16.
+- Drafter (`--drafter`): the assistant's projections NVFP4, its convolution projections Q8_0, the base kernels and
+  norms F32, the selector BF16, as `dflash.*` tensors.
+
+## Architecture
+
+The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
+
+- **Layers:** 52. Sliding-window attention (window 2,048) on 39 of them, full attention on the 13 global ones (3, 7, ...,
+  51), which carry no rotary positions (NoPE). 32 query heads and 2 KV heads of 128.
+- **Attention:** weightless q/k RMS norms, the query scaled by `qk_scale_factor` (3.87), and an output gate on its own
+  projection, `sigmoid(gate_proj(x))`.
+- **Norms:** centered RMS sandwich norms, input and pre-FFN at `1e-5`, post-attention and post-FFN at `1e-8`. The token
+  embedding gets a weightless RMS norm of its own.
+- **FFN:** dense SwiGLU of 19,968.
+- **Head:** final norm at `1e-5`, untied head, logits scaled by `output_multiplier` (0.196116) and softcapped
+  `20 * tanh(x / 20)`.
+- **Drafter:** DFlash-2: blocks of 16 (15 drafts and an anchor), 5 non-causal layers reading target layers 1, 13, 25, 37
+  and 49, selector rank 256 top-16, sliding window 2,048, convolution kernel 2 over groups of 16.
+- **Vision:** ViT-G/14, 50 layers of 1,536 wide (16 heads, 8,960 GELU), window attention over 32 x 32 patches on 3 of 4
+  layers and full attention on the rest with a full final layer, 2D axial rotary positions, a 32 x 32 position table
+  resampled bilinearly, pixel shuffle 2, at most 4,096 tokens a picture. A 2-layer GELU adapter (1,536 to 6,144)
+  projects to the text width and a weightless RMS norm closes it. Video: 2 fps, up to 600 frames, 2-frame temporal
+  patches, temporal compression 4, at most 256 tokens a frame.
+
+## Prompt and decode
+
+- Recommended sampling (the pack's `general.sampling.*`): temperature 1.0, top p 0.95, top k 64.
+- Reasoning effort: `low`, `medium`, `high`, `xhigh` (the template's default is `xhigh`).
+- The hybrid KV cache keeps the 39 sliding-window layers in fp16 over their window and the 13 global layers over the
+  whole context; upstream engines quantize the global layers alone.
+
+## Reference
+
+`tools/muse_glimmer_reference.py` is the NumPy (CPU, float32) forward of the text model, from the pack or from the
+release's NVFP4 safetensors. On the five-token prompt `The capital of France is` the pack's and the release's logits
+match to the bit and the model predicts ` Paris`.
