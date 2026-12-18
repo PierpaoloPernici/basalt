@@ -63,6 +63,19 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true);
             } else {
+                // one keys bound's graphs at a time: each graph holds device memory for its nodes, and once the
+                // conversation has moved to a larger bound the old bound's graphs are not replayed again
+                const uint64_t bound = (uint64_t) keys << 16;
+                bool other = false;
+                for (const auto& [k, g] : graphs_)
+                    if ((k & ~0xFFFFull) != bound) { other = true; break; }
+                if (other) {
+                    cudaStreamSynchronize(stream_);
+                    for (auto it = graphs_.begin(); it != graphs_.end();)
+                        it = (it->first & ~0xFFFFull) != bound ? graphs_.erase(it) : std::next(it);
+                    for (auto it = direct_.begin(); it != direct_.end();)
+                        it = (*it & ~0xFFFFull) != bound ? direct_.erase(it) : std::next(it);
+                }
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {

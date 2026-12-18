@@ -564,7 +564,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     const int n_sessions = std::max(req.sessions, 1);
     core::ExpertTier::Reserve res;
     res.copies = need;
-    res.homes = need + PromptPath::min_reserve_bytes(g, ctx_);
+    res.homes = need + PromptPath::min_reserve_bytes(g, ctx_) + PromptPath::kRunHeadroom;
     res.beside_homes = 0;   // sessions are already allocated before plan_ext() / reclaim() / replan()
     res.modules = (uint64_t) n_sessions * (128 * kMiB);   // CUDA module + per-session graph headroom before first decode
     res.per_off = 2 * slot;

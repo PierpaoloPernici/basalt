@@ -33,6 +33,8 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
     static constexpr int kExpSubRows = 2048;
+    /// VRAM the prompt path leaves free beside its own room for the kernels and decode graphs loaded after the start.
+    static constexpr uint64_t kRunHeadroom = 512ull << 20;
 
     PromptPath(Mistral5Model& m, Session& s);
     ~PromptPath();
