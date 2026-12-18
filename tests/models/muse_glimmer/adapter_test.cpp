@@ -93,6 +93,15 @@ int main(int argc, char** argv) {
             check(windows_ok, "the geometry carries the per-layer sliding windows for the KV rings");
             check(dense::kv_format_for_layer(g, 0, 2) == 0 && dense::kv_format_for_layer(g, 3, 2) == 2 &&
                       dense::kv_format_for_layer(g, 0, 0) == 0, "sliding layers stay fp16 in a hybrid quantized run");
+            if (const core::Json* hf = file.meta().get("hf_config")) {
+                if (const core::Json* vc = hf->get("vision_config"); vc != nullptr && vc->is_object()) {
+                    const core::Json* ij = vc->get("use_ij_pos_encoding");
+                    const core::Json* vr = vc->get("video_compression_ratio");
+                    check(ij != nullptr && ij->type == core::Json::Type::Bool && ij->b && vr != nullptr &&
+                              vr->is_number() && vr->i64() == 4,
+                          "the 1.5 vision config carries ij position encoding and video compression 4");
+                }
+            }
             dense::BlockDrafter bd;
             err.clear();
             check(muse_glimmer::block_meta(gg, bd, g.n_embd, g.n_layers, err), "the pack's DFlash 2 block drafter shape");

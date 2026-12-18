@@ -118,8 +118,12 @@ void launch_muse_patch_rows(const uint8_t* rgb, int w, int gx, int gy, int patch
 /// order `src` (idx[w] selects the source row).
 void launch_muse_patch_rows_f32(const float* src, const int32_t* idx, __nv_bfloat16* rows, int r0, int count, cudaStream_t s);
 /// x[w] += the 32 x 32 position table bilinearly resampled (align_corners false, zero padding) at the reference's
-/// (row = idx[w] / gy, col = idx[w] % gy) coordinate on the gx x gy grid; n rows of 1536.
-void launch_muse_embed(float* x, const float* pos_table, int n, int gx, int gy, const int32_t* idx, cudaStream_t s);
+/// coordinate on the gx x gy grid: use_ij = true samples (row, col) = (idx row, idx column) directly (1.5), false
+/// swaps the axes (1.0); n rows of 1536.
+void launch_muse_embed(float* x, const float* pos_table, int n, int gx, int gy, const int32_t* idx, bool use_ij, cudaStream_t s);
+/// Averages pool x pool spatial blocks of bf16 rows [n][1536] (raster order, gx by gy patches) into bf16 rows
+/// [n / (pool * pool)][1536].
+void launch_muse_pool(const __nv_bfloat16* in, __nv_bfloat16* out, int gx, int gy, int pool, int count, cudaStream_t s);
 /// tab[w][d] = (cos, sin) for window-order row w and rotated half-pair d (0..47): d < 24 the patch's column + 1,
 /// d >= 24 its row + 1, each by 10000^(-(d % 24) / 24); n rows.
 void launch_muse_rope(float* tab, int n, int gx, const int32_t* idx, cudaStream_t s);

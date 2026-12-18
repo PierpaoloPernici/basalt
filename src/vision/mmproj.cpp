@@ -97,6 +97,19 @@ Value read_value(Cursor& c, uint32_t t, int depth = 0) {
 
 }  // namespace
 
+bool Mmproj::set_encoding_options(bool use_ij_pos_encoding, int video_compression_ratio, std::string& err) {
+    if (video_compression_ratio < 1) { err = "invalid video compression ratio"; return false; }
+    const int pool = (int) std::lround(std::sqrt((double) video_compression_ratio));
+    if (pool < 1 || pool * pool != video_compression_ratio) {
+        err = "video compression ratio is not a positive perfect square";
+        return false;
+    }
+    hp_.use_ij_pos_encoding = use_ij_pos_encoding;
+    hp_.video_compression_ratio = video_compression_ratio;
+    hp_.video_pool_factor = pool;
+    return true;
+}
+
 void Mmproj::release() {
     if (map_ && !mapped_) basalt::platform::free_aligned(map_);
     mapping_.reset();
@@ -214,6 +227,8 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     hp_.pos_h = int_param("clip.vision.pos_emb_height", 0, false);
     hp_.pos_w = int_param("clip.vision.pos_emb_width", 0, false);
     hp_.window_grid = int_param("clip.vision.window_grid", 0, false);
+    hp_.use_ij_pos_encoding = num("clip.vision.use_ij_pos_encoding", 0, false) != 0;
+    hp_.video_compression_ratio = int_param("clip.vision.video_compression_ratio", 1, false);
     hp_.adapter_in = int_param("clip.vision.adapter.in_size", 0, false);
     hp_.adapter_hidden = int_param("clip.vision.adapter.hidden_size", 0, false);
     hp_.max_image_tokens = int_param("clip.vision.max_image_tokens", 0, false);
@@ -224,6 +239,12 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     if (!err.empty()) {
         release();
         return false;
+    }
+    const int pool = (int) std::lround(std::sqrt((double) hp_.video_compression_ratio));
+    hp_.video_pool_factor = pool;
+    if (hp_.video_compression_ratio < 1 || pool < 1 || pool * pool != hp_.video_compression_ratio) {
+        release();
+        return fail("invalid projector hyper-parameters");
     }
     if (hp_.patch <= 0 || hp_.embd <= 0 || hp_.ffn <= 0 || hp_.layers <= 0 || hp_.heads <= 0 || hp_.merge <= 0 ||
         hp_.proj <= 0 || hp_.embd % hp_.heads != 0 || hp_.image_size < 0 || hp_.min_pixels < 0 ||

@@ -140,6 +140,24 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     }
     for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident);
+    {
+        core::ModelFile file;
+        std::string why;
+        if (file.open(path, why) && file.load_meta(why)) {
+            const core::Json* hf = file.meta().get("hf_config");
+            const core::Json* vc = hf ? hf->get("vision_config") : nullptr;
+            if (vc != nullptr && vc->is_object()) {
+                if (const core::Json* p = vc->get("use_ij_pos_encoding"); p != nullptr && p->type == core::Json::Type::Bool) {
+                    o.vision_use_ij_pos_encoding = p->b;
+                    o.vision_encoding_given = true;
+                }
+                if (const core::Json* p = vc->get("video_compression_ratio"); p != nullptr && p->is_number() && p->i64() >= 1) {
+                    o.vision_video_compression_ratio = (int) p->i64();
+                    o.vision_encoding_given = true;
+                }
+            }
+        }
+    }
     o.kv_pool = o.kv_resident == 0;
     o.kv_floor = o.kv_pool ? req.kv_floor : 0;
     const bool want_block = o.drafter == dense::Drafter::Block;

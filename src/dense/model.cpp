@@ -711,8 +711,16 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             err = o.arch + ": --vision needs the pack's vision/mmproj section";
             return nullptr;
         }
-        if (!m->mmproj->open(o.mmproj, err, o.vision_projector.c_str()) || !m->encoder->stage(*m->mmproj, true, err) ||
-            !m->encoder->create(err)) {
+        if (!m->mmproj->open(o.mmproj, err, o.vision_projector.c_str())) {
+            err = o.arch + ": vision: " + err;
+            return nullptr;
+        }
+        if (o.vision_encoding_given &&
+            !m->mmproj->set_encoding_options(o.vision_use_ij_pos_encoding, o.vision_video_compression_ratio, err)) {
+            err = o.arch + ": vision: " + err;
+            return nullptr;
+        }
+        if (!m->encoder->stage(*m->mmproj, true, err) || !m->encoder->create(err)) {
             err = o.arch + ": vision: " + err;
             return nullptr;
         }

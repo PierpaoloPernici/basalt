@@ -120,6 +120,8 @@ struct CudaEncoder::Impl {
     // adapter and a weightless RMS norm.
     bool muse = false;
     int muse_patch = 14, muse_temporal = 2, muse_pos_rows = 1024, muse_win = 32;
+    bool muse_use_ij = false;
+    int muse_video_pool = 1;
     float muse_perception_eps = 1e-5f;
     std::vector<uint8_t> muse_window;
     size_t o_mprew = 0, o_mpreb = 0, o_mfc1 = 0, o_mfc2 = 0, o_mproj = 0;
@@ -285,6 +287,8 @@ struct CudaEncoder::Impl {
             E = ME; F = 8960; D = MD; DP = MD; patch = 14;
             muse_patch = h.patch; muse_temporal = h.patch_temporal;
             muse_pos_rows = h.pos_h * h.pos_w; muse_win = h.window_grid;
+            muse_use_ij = h.use_ij_pos_encoding;
+            muse_video_pool = h.video_pool_factor > 0 ? h.video_pool_factor : 1;
             muse_perception_eps = h.perception_eps > 0.f ? h.perception_eps : 1e-5f;
             if (h.embd != ME || h.ffn != F || h.heads != H || h.layers != 50 || h.patch != 14 || h.merge != 2 ||
                 h.proj <= 0 || h.patch_temporal != 2 || h.pos_h != 32 || h.pos_w != 32 || h.window_grid != 32 ||
@@ -989,8 +993,14 @@ struct CudaEncoder::Impl {
     }
 
     // The layers and the rest of the tower once x holds the patch embeddings in window order (and idx is on the card).
-    bool run_muse_tail(int n, int gx, int gy, const TapFn& tap, std::vector<float>& out) {
-        const int m = n / 4;
+    bool run_muse_tail(int n, int gx, int gy, int pool, const TapFn& tap, std::vector<float>& out) {
+        const int p = pool > 0 ? pool : 1;
+        if (p > 1 && (gx % (2 * p) != 0 || gy % (2 * p) != 0)) {
+            fail("video patch grid is not divisible by the compression pool");
+            return false;
+        }
+        const int pn = n / (p * p), pgx = gx / p, pgy = gy / p;
+        const int m = pn / 4;
         std::pair<int, int> se_full = {0, n};
         std::vector<int32_t> winidx;
         std::vector<std::pair<int, int>> se_w;
@@ -1011,7 +1021,7 @@ struct CudaEncoder::Impl {
             return true;
         };
         const int C = std::min(n, 1024);
-        launch_muse_embed(x, pos, n, gx, gy, idx, stream);
+        launch_muse_embed(x, pos, n, gx, gy, idx, muse_use_ij, stream);
         launch_muse_rope(rope, n, gx, idx, stream);
         if (!host_tap("embed", x, (size_t) n * ME, false)) return false;
         launch_layernorm(x, mprew, mpreb, act, n, ME, eps, stream);
@@ -1048,9 +1058,15 @@ struct CudaEncoder::Impl {
         launch_muse_scatter(x, xr, idx, n, ME, stream);
         launch_layernorm(xr, postw, postb, act, n, ME, eps, stream);
         if (!host_tap("post_ln", act, (size_t) n * ME, true)) return false;
+        const __nv_bfloat16* hidden = act;
+        if (p > 1) {
+            __nv_bfloat16* pooled = reinterpret_cast<__nv_bfloat16*>(x);
+            launch_muse_pool(act, pooled, gx, gy, p, pn, stream);
+            hidden = pooled;
+        }
         for (int r0 = 0; r0 < m; r0 += C) {
             const int c = std::min(C, m - r0);
-            launch_muse_pixel_shuffle(act, aux, gx, gy, r0, c, stream);
+            launch_muse_pixel_shuffle(hidden, aux, pgx, pgy, r0, c, stream);
             if (!gemm_bf16(aux, mfc1, g, c, 4096, 6144)) return false;
             launch_gelu_erf(g, aux, (size_t) c * 4096, stream);
             if (!gemm_bf16(aux, mfc2, g, c, 4096, 4096)) return false;
@@ -1091,7 +1107,7 @@ struct CudaEncoder::Impl {
             launch_muse_patch_rows(d_img, img.w, gx, gy, patch, idx, aux, r0, c, stream);
             if (!gemm_bf16(aux, wpatch16, x + (size_t) r0 * ME, c, ME, 2 * 3 * 14 * 14)) return false;
         }
-        return run_muse_tail(n, gx, gy, tap, out);
+        return run_muse_tail(n, gx, gy, 1, tap, out);
     }
 
     // One two-frame video group already cut into normalised float patch rows [n][1176] in raster order.
@@ -1104,7 +1120,11 @@ struct CudaEncoder::Impl {
         }
         const int n = gx * gy;
         constexpr int MPV = 2 * 3 * 14 * 14;
-        if (n > nmax || patches.size() != (size_t) n * MPV) { fail("image outside the sized range"); return false; }
+        const int pool = muse_video_pool > 0 ? muse_video_pool : 1;
+        if (n > nmax || patches.size() != (size_t) n * MPV || gx % (2 * pool) != 0 || gy % (2 * pool) != 0) {
+            fail(pool > 1 ? "video patch grid is not divisible by the compression pool" : "image outside the sized range");
+            return false;
+        }
         std::vector<int32_t> winidx;
         std::vector<std::pair<int, int>> se_w;
         muse_windows(gx, gy, n, winidx, se_w);
@@ -1117,7 +1137,7 @@ struct CudaEncoder::Impl {
             launch_muse_patch_rows_f32(src, idx, aux, r0, c, stream);
             if (!gemm_bf16(aux, wpatch16, x + (size_t) r0 * ME, c, ME, MPV)) return false;
         }
-        return run_muse_tail(n, gx, gy, tap, out);
+        return run_muse_tail(n, gx, gy, pool, tap, out);
     }
 
     // The pooled tower on a picture of whole cells: its bytes go to the device, which cuts them into bf16 patch rows in pool

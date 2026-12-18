@@ -33,6 +33,9 @@ struct Hparams {
     int patch_temporal = 1, pos_h = 0, pos_w = 0, window_grid = 0;
     int adapter_in = 0, adapter_hidden = 0, max_image_tokens = 0;
     float perception_eps = 0.f;
+    bool use_ij_pos_encoding = false;    ///< clip.vision.use_ij_pos_encoding: patch (row, col) resampling order
+    int video_compression_ratio = 1;     ///< clip.vision.video_compression_ratio: spatial pooling before pixel shuffle
+    int video_pool_factor = 1;           ///< sqrt(video_compression_ratio)
     std::vector<int> window_attention;   ///< clip.vision.window_attention_pattern: 1 window attention, 0 full
 };
 
@@ -54,6 +57,9 @@ public:
     const Hparams& hp() const { return hp_; }
     /// The `projector` the file was opened as (the name its model asked for).
     const std::string& projector() const { return projector_; }
+    /// Overrides the vision encoding options a pack's config carries when its projector file predates them.
+    bool set_encoding_options(bool use_ij_pos_encoding, int video_compression_ratio, std::string& err);
+
     /// A tensor by name; null when absent.
     const TensorRef* find(const std::string& name) const;
     /// A required tensor of the given type and element count (ne product); null with `err` set otherwise.

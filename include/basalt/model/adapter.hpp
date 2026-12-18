@@ -200,6 +200,7 @@ struct VideoSpec {
     bool temporal_outer = false;      ///< patch row layout (temporal, channel, row, col), else (channel, temporal, ...)
     bool raster_patches = false;      ///< patch rows in raster order (not 2x2 merge order)
     bool first_frame_timestamps = false;  ///< one prompt time per pair: the pair's first frame (not the mean)
+    int compression_ratio = 1;        ///< spatial averaging (sqrt x sqrt) before pixel shuffle, 1: none
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).

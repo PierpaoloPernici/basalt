@@ -111,6 +111,7 @@ public:
         v.temporal_outer = m_.o.vision_video_temporal_outer;
         v.raster_patches = m_.o.vision_video_raster;
         v.first_frame_timestamps = m_.o.vision_video_first_frame_ts;
+        v.compression_ratio = m_.mmproj ? m_.mmproj->hp().video_compression_ratio : 1;
         return v;
     }
     Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;

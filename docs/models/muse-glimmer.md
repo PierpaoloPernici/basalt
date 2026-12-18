@@ -45,8 +45,10 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
 - **Vision:** ViT-G/14, 50 layers of 1,536 wide (16 heads, 8,960 GELU), window attention over 32 x 32 patches on 3 of 4
   layers and full attention on the rest with a full final layer, 2D axial rotary positions, a 32 x 32 position table
   resampled bilinearly, pixel shuffle 2, at most 4,096 tokens a picture. A 2-layer GELU adapter (1,536 to 6,144)
-  projects to the text width and a weightless RMS norm closes it. Video: 2 fps, up to 600 frames, 2-frame temporal
-  patches, temporal compression 4, at most 256 tokens a frame.
+  projects to the text width and a weightless RMS norm closes it. The learned 32 x 32 position table is resampled
+  with the 1.5 `use_ij_pos_encoding` row/column order. Video: 2 fps, up to 600 frames, 2-frame temporal patches,
+  spatial compression ratio 4 (a 2 x 2 average over the patch grid before pixel shuffle), at most 256 tokens a frame
+  before that compression (64 after).
 
 ## Prompt and decode
 
@@ -65,8 +67,9 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
   the text model then reads its rows at the `<|patch|>` positions.
 - Video: `--vision dynamic` decodes/samples at 2 fps (up to 600 frames, even count rounded down), resizes each frame
   to its aspect-ratio canvas under 256 merged tokens, cuts frames into two-frame temporal groups, encodes each group
-  with both temporal taps and emits the `<|video|>` pad rows with one `Time: X.Xs` per group (the first frame's time).
-  `--video-max-tokens` overrides the per-frame merged-token budget.
+  with both temporal taps, averages the 2 x 2 spatial patch blocks before pixel shuffle (compression ratio 4) and
+  emits the `<|video|>` pad rows with one `Time: X.Xs` per group (the first frame's time). `--video-max-tokens`
+  overrides the per-frame budget before the 2 x 2 pooling.
 - Known limit: multi-GPU is not wired yet (`--gpu-mode` has no mode on this model).
 
 ## Verification
@@ -80,12 +83,13 @@ window 2048, NoPE, the separate gate and the logits' cap), and `tests/kernels` r
 
 The vision tower was checked against a NumPy reference built from the pack's `vision/mmproj`: on a 56 x 56 picture the
 position-embedding + patch rows match to 1e-6 and early layers to the BF16/FP16 rounding of the stack (cosine
-> 0.999998); a 476 x 28 picture crosses two 32-patch windows and shows the same agreement (window ordering, partial
-window segments and the non-square position interpolation). The live server with `--vision dynamic` answers image
-requests (a 64 x 64 four-quadrant picture is read as red, green, blue, yellow top-left to bottom-right) and video
-requests (`tests/data/video/synth.mp4` encodes two two-frame groups; a 56 x 56 still looped as a video gives exactly the
-image path's rows, max difference 0). `tests/vision/video_test` checks the Muse sampling, 28-pixel ratio frame sizing,
-temporal-outer raster patch layout and first-frame timestamps.
+> 0.999998); a 476 x 28 picture crosses two 32-patch windows; with the 1.5 `use_ij_pos_encoding` row/column order its
+resampled position embeddings match to 2e-4 and early layers to cosine > 0.999998 (the 1.0 swapped order used before
+this check did not). For video, a 56 x 56 still looped as a video is compressed to one row (not four) and the live
+server's prompt loses the corresponding pad tokens; the pooled output follows the reference 2 x 2 average and pixel
+shuffle. The live server with `--vision dynamic` answers image requests (a 64 x 64 four-quadrant picture is read as
+red, green, blue, yellow top-left to bottom-right) and video requests. `tests/vision/video_test` checks the Muse
+sampling, 28-pixel ratio frame sizing, temporal-outer raster patch layout and first-frame timestamps.
 
 ## Reference
 

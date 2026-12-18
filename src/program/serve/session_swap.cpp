@@ -247,9 +247,12 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             std::vector<float> patches, rows;
             basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
             std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
-            const int f = geo.patch * geo.merge;
+            const int pool = (int) std::lround(std::sqrt((double) std::max(1, spec.compression_ratio)));
+            const int f = geo.patch * geo.merge * (pool > 0 ? pool : 1);
             const int groups = v.groups(), nx = v.canvas.w / f, ny = v.canvas.h / f;
-            if (groups <= 0) {
+            if (pool < 1 || pool * pool != spec.compression_ratio || v.canvas.w % f != 0 || v.canvas.h % f != 0) {
+                fail = "the video canvas is not divisible by the model's compressed patch grid";
+            } else if (groups <= 0) {
                 fail = "video has no frames";
             } else {
                 const size_t per = patches.size() / (size_t) groups;

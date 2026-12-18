@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import multiprocessing
 import pathlib
 import re
@@ -394,6 +395,15 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     ip = pp.get("image_processor", {})
     if vc.get("model_type") != "muse_glimmer_vision":
         raise S.ConvertError(f"config.json: vision_config model_type {vc.get('model_type')!r}")
+    use_ij = vc.get("use_ij_pos_encoding", False)
+    if not isinstance(use_ij, bool):
+        raise S.ConvertError("config.json: vision_config.use_ij_pos_encoding is not a boolean")
+    video_ratio = vc.get("video_compression_ratio", 1)
+    if not isinstance(video_ratio, int) or isinstance(video_ratio, bool) or video_ratio < 1:
+        raise S.ConvertError("config.json: vision_config.video_compression_ratio is not a positive perfect square")
+    pool_factor = math.isqrt(video_ratio)
+    if pool_factor * pool_factor != video_ratio:
+        raise S.ConvertError("config.json: vision_config.video_compression_ratio is not a positive perfect square")
     for k, want in (("hidden_size", 1536), ("intermediate_size", 8960), ("num_hidden_layers", 50),
                     ("num_attention_heads", 16), ("patch_size", 14), ("patch_temporal", 2), ("merge_size", 2),
                     ("pos_emb_height", 32), ("pos_emb_width", 32), ("hidden_act", "gelu"),
@@ -434,6 +444,8 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
                     ("clip.vision.spatial_merge_size", merge, "u32"),
                     ("clip.vision.pos_emb_height", int(vc["pos_emb_height"]), "u32"),
                     ("clip.vision.pos_emb_width", int(vc["pos_emb_width"]), "u32"),
+                    ("clip.vision.use_ij_pos_encoding", use_ij, "bool"),
+                    ("clip.vision.video_compression_ratio", video_ratio, "u32"),
                     ("clip.vision.window_grid", window_side, "u32"),
                     ("clip.vision.rope.freq_base", C.f32(vc["rope_parameters"]["rope_theta"]), "f32"),
                     ("clip.vision.adapter.hidden_size", proj_dim, "u32"),

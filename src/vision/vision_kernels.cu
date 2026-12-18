@@ -605,23 +605,50 @@ __device__ __forceinline__ void muse_hat_taps(int S, int size, int i, int& i0, i
     i1 = min(max(a + 1, 0), S - 1);
 }
 
-__global__ void muse_embed_k(float* x, const float* pos, int n, int gx, int gy, const int32_t* idx) {
+__global__ void muse_embed_k(float* x, const float* pos, int n, int gx, int gy, const int32_t* idx, int use_ij) {
     const int w = blockIdx.x;
     if (w >= n) return;
     const int orig = idx[w];
-    // the reference feeds (w, h) to the interpolation helper, whose raster order then reads the original index as
-    // row = orig / gy, col = orig % gy on axes of size gx and gy
-    const int row_coord = orig / gy, col_coord = orig % gy;
+    int row_coord, col_coord, ny, nx;
+    if (use_ij) {
+        // 1.5: the table's row is the patch row (gy taps), its column the patch column (gx taps)
+        row_coord = orig / gx;
+        col_coord = orig % gx;
+        ny = gy;
+        nx = gx;
+    } else {
+        // 1.0: the reference feeds (w, h) to the interpolation helper, whose raster order then reads the original
+        // index as row = orig / gy, col = orig % gy on axes of size gx and gy
+        row_coord = orig / gy;
+        col_coord = orig % gy;
+        ny = gx;
+        nx = gy;
+    }
     int y0, y1, x0, x1;
     float wy0, wy1, wx0, wx1;
-    muse_hat_taps(MPOS, gx, row_coord, y0, y1, wy0, wy1);
-    muse_hat_taps(MPOS, gy, col_coord, x0, x1, wx0, wx1);
+    muse_hat_taps(MPOS, ny, row_coord, y0, y1, wy0, wy1);
+    muse_hat_taps(MPOS, nx, col_coord, x0, x1, wx0, wx1);
     const float w00 = wy0 * wx0, w01 = wy0 * wx1, w10 = wy1 * wx0, w11 = wy1 * wx1;
     float* xr = x + (size_t) w * ME;
     const float *p00 = pos + ((size_t) y0 * MPOS + x0) * ME, *p01 = pos + ((size_t) y0 * MPOS + x1) * ME,
                 *p10 = pos + ((size_t) y1 * MPOS + x0) * ME, *p11 = pos + ((size_t) y1 * MPOS + x1) * ME;
     for (int c = threadIdx.x; c < ME; c += blockDim.x)
         xr[c] += p00[c] * w00 + p01[c] * w01 + p10[c] * w10 + p11[c] * w11;
+}
+
+__global__ void muse_pool_k(const __nv_bfloat16* in, __nv_bfloat16* out, int gx, int gy, int pool, int nout) {
+    const int r = blockIdx.x;
+    if (r >= nout) return;
+    const int gxo = gx / pool;
+    const int by = r / gxo, bx = r % gxo;
+    const float inv = 1.0f / (float) (pool * pool);
+    for (int c = threadIdx.x; c < ME; c += blockDim.x) {
+        float acc = 0.f;
+        for (int dy = 0; dy < pool; ++dy)
+            for (int dx = 0; dx < pool; ++dx)
+                acc += __bfloat162float(in[((size_t) (by * pool + dy) * gx + (size_t) (bx * pool + dx)) * ME + c]);
+        out[(size_t) r * ME + c] = __float2bfloat16_rn(acc * inv);
+    }
 }
 
 __global__ void muse_rope_k(float* tab, int n, int gx, const int32_t* idx) {
@@ -933,8 +960,11 @@ void launch_muse_patch_rows(const uint8_t* rgb, int w, int gx, int gy, int patch
 void launch_muse_patch_rows_f32(const float* src, const int32_t* idx, __nv_bfloat16* rows, int r0, int count, cudaStream_t s) {
     if (count > 0) muse_patch_rows_f32_k<<<count, 256, 0, s>>>(src, idx, rows, r0);
 }
-void launch_muse_embed(float* x, const float* pos, int n, int gx, int gy, const int32_t* idx, cudaStream_t s) {
-    if (n > 0) muse_embed_k<<<n, 256, 0, s>>>(x, pos, n, gx, gy, idx);
+void launch_muse_embed(float* x, const float* pos, int n, int gx, int gy, const int32_t* idx, bool use_ij, cudaStream_t s) {
+    if (n > 0) muse_embed_k<<<n, 256, 0, s>>>(x, pos, n, gx, gy, idx, use_ij ? 1 : 0);
+}
+void launch_muse_pool(const __nv_bfloat16* in, __nv_bfloat16* out, int gx, int gy, int pool, int count, cudaStream_t s) {
+    if (count > 0) muse_pool_k<<<count, 256, 0, s>>>(in, out, gx, gy, pool, count);
 }
 void launch_muse_rope(float* tab, int n, int gx, const int32_t* idx, cudaStream_t s) {
     if (n > 0) muse_rope_k<<<blocks(n, 128), 128, 0, s>>>(tab, n, gx, idx);
