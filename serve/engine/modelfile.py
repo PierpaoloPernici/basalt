@@ -114,11 +114,13 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
-    if vision and dialect_for(cfg["arch"]).in_engine_vision:
+    dialect = dialect_for(cfg["arch"])
+    if vision and dialect.in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-        has_inline_vision = any(k.endswith(".vision.block_count") for k in (meta.get("gguf_kv") or {}))
-        if "vision/mmproj" not in mf.sections and not has_inline_vision:
+        kv_key = dialect.vision_kv_key
+        has_embedded = isinstance(kv_key, str) and bool(kv_key) and bool((meta.get("gguf_kv") or {}).get(kv_key))
+        if "vision/mmproj" not in mf.sections and not has_embedded:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}
