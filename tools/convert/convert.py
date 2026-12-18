@@ -90,6 +90,14 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
                      NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8)
 
+From a Muse Glimmer 1.5 checkpoint (no --sections-from; tools/convert/checkpoint_glimmer.py)
+  --checkpoint DIR   Meta's Muse Glimmer 1.5 NVFP4 ModelOpt checkpoint (meta-models/Muse-Glimmer-1.5-30B-NVFP4):
+                     NVFP4 projections kept as NVFP4_PLANES with their weight_scale_2 as <name>.scale, the embedding and
+                     head padded with zero rows to a multiple of 128, centered RMS norms F32 with +1 folded in, the
+                     vision tower (MXFP8 / NVFP4 decoded to BF16) as a clip GGUF (projector muse_glimmerv);
+                     tokenizer and metadata from the checkpoint's files. Everything comes from DIR.
+  --drafter DIR      Meta's DFlash 2 assistant (meta-models/Muse-Glimmer-1.5-30B-assistant) added as dflash.* tensors
+
 From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkling2.py)
   --checkpoint DIR   Thinking Machines' Inkling 2 checkpoint (NVFP4 / MXFP8 experts, BF16 dense projections and vision
                      tower, mtp.safetensors beside the shards)
@@ -856,6 +864,12 @@ def main():
                 ap.error("--head goes with a qwen35 checkpoint")
             import checkpoint_gemma4 as G
             G.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
+            if a.dflash2 or a.head or a.trunk or a.mlp_nvfp4 or a.experts_mxfp8:
+                ap.error("a muse_glimmer --checkpoint takes only --out, --name, --drafter, --workers and --force")
+            import checkpoint_glimmer as GL
+            GL.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "inkling2_loop":
             if a.drafter or a.head:
