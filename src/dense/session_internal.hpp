@@ -99,9 +99,10 @@ public:
     // session_prompt.cpp
     Result prefill_chunk(const model::PrefillRequest& r) override;
 
-    bool reads_patches() const override { return m_.encoder != nullptr; }
+    bool reads_patches() const override { return m_.encoder != nullptr && m_.o.vision_video; }
     Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
+    Result encode_picture(const vision::Image& img, int tokens, std::vector<float>& rows);
 
     void images_done() override { m_.vision_detach(); }
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,

@@ -29,6 +29,11 @@ struct Hparams {
     float eps = 0.f;
     float rope_theta = 0.f;   ///< the rotary base, when the file states one (clip.vision.rope.freq_base)
     float mean[3] = {0, 0, 0}, std[3] = {1, 1, 1};
+    // optional encoders (muse_glimmerv):
+    int patch_temporal = 1, pos_h = 0, pos_w = 0, window_grid = 0;
+    int adapter_in = 0, adapter_hidden = 0, max_image_tokens = 0;
+    float perception_eps = 0.f;
+    std::vector<int> window_attention;   ///< clip.vision.window_attention_pattern: 1 window attention, 0 full
 };
 
 class Mmproj {

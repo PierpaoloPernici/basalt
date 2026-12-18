@@ -210,13 +210,28 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     hp_.proj = int_param("clip.vision.projection_dim", 0);
     hp_.eps = (float) num("clip.vision.attention.layer_norm_epsilon", 1e-6, false);
     hp_.rope_theta = (float) num("clip.vision.rope.freq_base", 0, false);
+    hp_.patch_temporal = int_param("clip.vision.patch_temporal", 1, false);
+    hp_.pos_h = int_param("clip.vision.pos_emb_height", 0, false);
+    hp_.pos_w = int_param("clip.vision.pos_emb_width", 0, false);
+    hp_.window_grid = int_param("clip.vision.window_grid", 0, false);
+    hp_.adapter_in = int_param("clip.vision.adapter.in_size", 0, false);
+    hp_.adapter_hidden = int_param("clip.vision.adapter.hidden_size", 0, false);
+    hp_.max_image_tokens = int_param("clip.vision.max_image_tokens", 0, false);
+    hp_.perception_eps = (float) num("clip.vision.perception_norm_epsilon", 0, false);
+    if (auto it = kv.find("clip.vision.window_attention_pattern"); it != kv.end()) {
+        for (double v : it->second.arr) hp_.window_attention.push_back((int) std::lround(v));
+    }
     if (!err.empty()) {
         release();
         return false;
     }
     if (hp_.patch <= 0 || hp_.embd <= 0 || hp_.ffn <= 0 || hp_.layers <= 0 || hp_.heads <= 0 || hp_.merge <= 0 ||
         hp_.proj <= 0 || hp_.embd % hp_.heads != 0 || hp_.image_size < 0 || hp_.min_pixels < 0 ||
-        !std::isfinite(hp_.eps) || hp_.eps < 0.f || !std::isfinite(hp_.rope_theta) || hp_.rope_theta < 0.f) {
+        !std::isfinite(hp_.eps) || hp_.eps < 0.f || !std::isfinite(hp_.rope_theta) || hp_.rope_theta < 0.f ||
+        hp_.patch_temporal <= 0 || hp_.pos_h < 0 || hp_.pos_w < 0 || hp_.window_grid < 0 ||
+        hp_.adapter_in < 0 || hp_.adapter_hidden < 0 || hp_.max_image_tokens < 0 ||
+        !std::isfinite(hp_.perception_eps) || hp_.perception_eps < 0.f ||
+        ((int) hp_.window_attention.size() != 0 && (int) hp_.window_attention.size() != hp_.layers)) {
         return fail("invalid projector hyper-parameters");
     }
     for (const char* k : {"clip.vision.image_mean", "clip.vision.image_std"}) {

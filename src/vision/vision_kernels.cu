@@ -564,6 +564,256 @@ __global__ void pool_finish_k(const float* x, const float* bias, const float* sc
     for (int i = 0; i < 36; ++i) y[(size_t) row * E + i * 32 + lane] = __float2bfloat16_rn(v[i] * inv);
 }
 
+
+// ---- the Muse Glimmer tower ------------------------------------------------------------------------------------------
+constexpr int ME = 1536, MH = 16, MD = 96, MPATCH = 14, MPV = 1176, MPOS = 32, MROPE_PAIRS = 48;
+
+// window-order row w -> original raster patch `idx[w]`; a still's two temporal taps are the same frame
+__global__ void muse_patch_rows_k(const uint8_t* rgb, int w, int gx, int gy, int patch, const int32_t* idx,
+                                  __nv_bfloat16* rows, int r0) {
+    constexpr int PP = MPATCH * MPATCH;
+    const int t = r0 + blockIdx.x;
+    const int orig = idx[t];
+    const int ph = orig / gx, pw = orig - ph * gx;
+    __nv_bfloat16* dst = rows + (size_t) blockIdx.x * MPV;
+    for (int j = threadIdx.x; j < MPV; j += blockDim.x) {
+        const int rem = j % (3 * PP);
+        const int c = rem / PP, pix = rem % PP;
+        const int X = pw * patch + pix % patch, Y = ph * patch + pix / patch;
+        const float v = (float) rgb[((size_t) Y * w + X) * 3 + c];
+        dst[j] = __float2bfloat16_rn(__fmul_rn(2.0f, __fsub_rn(__fmul_rn(v, 1.0f / 255.0f), 0.5f)));
+    }
+}
+
+__device__ __forceinline__ void muse_hat_taps(int S, int size, int i, int& i0, int& i1, float& w0, float& w1) {
+    const float src = ((float) i + 0.5f) * (float) S / (float) size - 0.5f;
+    const float fl = floorf(src);
+    const int a = (int) fl;
+    w0 = fmaxf(1.0f - fabsf(src - fl), 0.0f);
+    w1 = fmaxf(1.0f - fabsf(src - fl - 1.0f), 0.0f);
+    if (a < 0 || a >= S) w0 = 0.f;
+    if (a + 1 < 0 || a + 1 >= S) w1 = 0.f;
+    i0 = min(max(a, 0), S - 1);
+    i1 = min(max(a + 1, 0), S - 1);
+}
+
+__global__ void muse_embed_k(float* x, const float* pos, int n, int gx, int gy, const int32_t* idx) {
+    const int w = blockIdx.x;
+    if (w >= n) return;
+    const int orig = idx[w];
+    // the reference feeds (w, h) to the interpolation helper, whose raster order then reads the original index as
+    // row = orig / gy, col = orig % gy on axes of size gx and gy
+    const int row_coord = orig / gy, col_coord = orig % gy;
+    int y0, y1, x0, x1;
+    float wy0, wy1, wx0, wx1;
+    muse_hat_taps(MPOS, gx, row_coord, y0, y1, wy0, wy1);
+    muse_hat_taps(MPOS, gy, col_coord, x0, x1, wx0, wx1);
+    const float w00 = wy0 * wx0, w01 = wy0 * wx1, w10 = wy1 * wx0, w11 = wy1 * wx1;
+    float* xr = x + (size_t) w * ME;
+    const float *p00 = pos + ((size_t) y0 * MPOS + x0) * ME, *p01 = pos + ((size_t) y0 * MPOS + x1) * ME,
+                *p10 = pos + ((size_t) y1 * MPOS + x0) * ME, *p11 = pos + ((size_t) y1 * MPOS + x1) * ME;
+    for (int c = threadIdx.x; c < ME; c += blockDim.x)
+        xr[c] += p00[c] * w00 + p01[c] * w01 + p10[c] * w10 + p11[c] * w11;
+}
+
+__global__ void muse_rope_k(float* tab, int n, int gx, const int32_t* idx) {
+    const int w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= n) return;
+    const int orig = idx[w];
+    const int ph = orig / gx, pw = orig - ph * gx;
+    for (int d = 0; d < MROPE_PAIRS; ++d) {
+        const int f = d < 24 ? d : d - 24;
+        const float inv = 1.0f / powf(10000.0f, (float) f / 24.0f);
+        const float th = (float) (d < 24 ? pw + 1 : ph + 1) * inv;
+        float sn, cs;
+        sincosf(th, &sn, &cs);
+        tab[((size_t) w * MROPE_PAIRS + d) * 2] = cs;
+        tab[((size_t) w * MROPE_PAIRS + d) * 2 + 1] = sn;
+    }
+}
+
+__global__ void muse_qkv_k(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n, int r0) {
+    const int t = r0 + blockIdx.x;
+    const float* r = g + (size_t) blockIdx.x * 3 * ME;
+    for (int i = threadIdx.x; i < 2 * MH * 48; i += blockDim.x) {
+        const int part = i / (MH * 48), rem = i % (MH * 48), hd = rem / 48, d = rem % 48;
+        const int ci = part * ME + hd * MD + d;
+        const float a = r[ci] + bias[ci], b = r[ci + 48] + bias[ci + 48];
+        const float c = rope[((size_t) t * MROPE_PAIRS + d) * 2], s = rope[((size_t) t * MROPE_PAIRS + d) * 2 + 1];
+        __half* dst = (part == 0 ? q : k) + ((size_t) hd * n + t) * MD;
+        dst[d] = __float2half_rn(a * c - b * s);
+        dst[d + 48] = __float2half_rn(b * c + a * s);
+    }
+    for (int i = threadIdx.x; i < MH * MD; i += blockDim.x) {
+        const int hd = i / MD, d = i % MD;
+        v[((size_t) hd * n + t) * MD + d] = __float2half_rn(r[2 * ME + i] + bias[2 * ME + i]);
+    }
+}
+
+template <int HD>
+__global__ void __launch_bounds__(128) muse_attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
+                                                         const __half* __restrict__ V, __nv_bfloat16* __restrict__ O, int n_total,
+                                                         int q_begin, int q_end, float scale_log2) {
+    constexpr int HDP = HD, DS = HDP + 8, KS = HDP / 16, NT = HD / 8, CH = HDP / 8, OW = MH * HD;
+    __shared__ __align__(16) __half sQ[BQ * DS], sK[BK * DS], sV[BK * DS];
+    const int h = blockIdx.y, q0 = q_begin + blockIdx.x * BQ, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int gq = lane >> 2, tg = lane & 3;
+    const __half* Qh = Q + (size_t) h * n_total * HDP;
+    const __half* Kh = K + (size_t) h * n_total * HDP;
+    const __half* Vh = V + (size_t) h * n_total * HDP;
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+    for (int i = tid; i < BQ * CH; i += 128) {
+        const int r = i / CH, c = i % CH;
+        *reinterpret_cast<uint4*>(&sQ[r * DS + c * 8]) =
+            q0 + r < q_end ? *reinterpret_cast<const uint4*>(Qh + (size_t) (q0 + r) * HDP + c * 8) : zero4;
+    }
+    __syncthreads();
+    uint32_t qa[KS][4];
+    const int r0 = warp * 16 + gq;
+#pragma unroll
+    for (int kk = 0; kk < KS; ++kk) {
+        qa[kk][0] = *reinterpret_cast<const uint32_t*>(&sQ[r0 * DS + kk * 16 + tg * 2]);
+        qa[kk][1] = *reinterpret_cast<const uint32_t*>(&sQ[(r0 + 8) * DS + kk * 16 + tg * 2]);
+        qa[kk][2] = *reinterpret_cast<const uint32_t*>(&sQ[r0 * DS + kk * 16 + tg * 2 + 8]);
+        qa[kk][3] = *reinterpret_cast<const uint32_t*>(&sQ[(r0 + 8) * DS + kk * 16 + tg * 2 + 8]);
+    }
+    float o[NT][4];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    const int nseg = q_end - q_begin;
+    for (int k0 = q_begin; k0 < q_end; k0 += BK) {
+        __syncthreads();
+        for (int i = tid; i < BK * CH; i += 128) {
+            const int r = i / CH, c = i % CH;
+            const int key = k0 + r;
+            const bool ok = key < q_end;
+            *reinterpret_cast<uint4*>(&sK[r * DS + c * 8]) = ok ? *reinterpret_cast<const uint4*>(Kh + (size_t) key * HDP + c * 8) : zero4;
+            *reinterpret_cast<uint4*>(&sV[r * DS + c * 8]) = ok ? *reinterpret_cast<const uint4*>(Vh + (size_t) key * HDP + c * 8) : zero4;
+        }
+        __syncthreads();
+        float s[8][4];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.f;
+#pragma unroll
+        for (int kk = 0; kk < KS; ++kk)
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sK[(nt * 8 + gq) * DS + kk * 16 + tg * 2]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[(nt * 8 + gq) * DS + kk * 16 + tg * 2 + 8]);
+                mma16816(s[nt], qa[kk], b0, b1);
+            }
+        float mx0 = -INFINITY, mx1 = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int key = k0 + nt * 8 + tg * 2 + (e & 1);
+                s[nt][e] = key < q_end ? s[nt][e] * scale_log2 : -INFINITY;
+                if (e < 2) mx0 = fmaxf(mx0, s[nt][e]); else mx1 = fmaxf(mx1, s[nt][e]);
+            }
+#pragma unroll
+        for (int o2 = 1; o2 <= 2; o2 <<= 1) {
+            mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, o2));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o2));
+        }
+        const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
+        const float al0 = exp2f(m0 - mn0), al1 = exp2f(m1 - mn1);
+        m0 = mn0; m1 = mn1;
+        float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            s[nt][0] = exp2f(s[nt][0] - mn0); s[nt][1] = exp2f(s[nt][1] - mn0);
+            s[nt][2] = exp2f(s[nt][2] - mn1); s[nt][3] = exp2f(s[nt][3] - mn1);
+            sum0 += s[nt][0] + s[nt][1]; sum1 += s[nt][2] + s[nt][3];
+        }
+        l0 = l0 * al0 + sum0; l1 = l1 * al1 + sum1;
+#pragma unroll
+        for (int dt = 0; dt < NT; ++dt) { o[dt][0] *= al0; o[dt][1] *= al0; o[dt][2] *= al1; o[dt][3] *= al1; }
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            uint32_t a[4];
+            a[0] = pack_half2(s[2 * kt][0], s[2 * kt][1]);
+            a[1] = pack_half2(s[2 * kt][2], s[2 * kt][3]);
+            a[2] = pack_half2(s[2 * kt + 1][0], s[2 * kt + 1][1]);
+            a[3] = pack_half2(s[2 * kt + 1][2], s[2 * kt + 1][3]);
+#pragma unroll
+            for (int dt = 0; dt < NT; ++dt) {
+                uint32_t b0, b1;
+                const uint32_t addr = (uint32_t) __cvta_generic_to_shared(&sV[(kt * 16 + (lane & 15)) * DS + dt * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(addr));
+                mma16816(o[dt], a, b0, b1);
+            }
+        }
+        (void) nseg;
+    }
+#pragma unroll
+    for (int o2 = 1; o2 <= 2; o2 <<= 1) {
+        l0 += __shfl_xor_sync(0xffffffffu, l0, o2);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, o2);
+    }
+    const float i0 = 1.0f / l0, i1 = 1.0f / l1;
+    const int ra = q0 + warp * 16 + gq, rb = ra + 8;
+#pragma unroll
+    for (int dt = 0; dt < NT; ++dt) {
+        const int col = h * HD + dt * 8 + tg * 2;
+        if (ra < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) ra * OW + col]) = __floats2bfloat162_rn(o[dt][0] * i0, o[dt][1] * i0);
+        if (rb < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) rb * OW + col]) = __floats2bfloat162_rn(o[dt][2] * i1, o[dt][3] * i1);
+    }
+}
+
+__global__ void muse_scatter_k(const float* x, float* out, const int32_t* idx, int n, int cols) {
+    const int w = blockIdx.x;
+    if (w >= n) return;
+    const int dst = idx[w];
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) out[(size_t) dst * cols + c] = x[(size_t) w * cols + c];
+}
+
+__global__ void gelu_erf_k(const float* x, __nv_bfloat16* y, size_t count) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) y[i] = __float2bfloat16_rn(gelu_erf(x[i]));
+}
+__global__ void bf16_to_f32_k(const __nv_bfloat16* x, float* y, size_t count) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) y[i] = __bfloat162float(x[i]);
+}
+
+__global__ void muse_pixel_shuffle_k(const __nv_bfloat16* hidden, __nv_bfloat16* rows, int gx, int gy, int r0) {
+    const int r = r0 + blockIdx.x;
+    const int mw = gx / 2;
+    const int by = r / mw, bx = r % mw;
+    __nv_bfloat16* dst = rows + (size_t) blockIdx.x * 4 * ME;
+    for (int i = threadIdx.x; i < 4 * ME; i += blockDim.x) {
+        const int e = i / 4, q = i % 4;
+        const int dy = q / 2, dx = q % 2;
+        const int src_r = (2 * by + dy) * gx + (2 * bx + dx);
+        dst[i] = hidden[(size_t) src_r * ME + e];
+    }
+}
+
+__global__ void muse_perception_norm_k(const float* x, float* y, int cols, float eps) {
+    const int row = blockIdx.x;
+    const float* xr = x + (size_t) row * cols;
+    float* yr = y + (size_t) row * cols;
+    __shared__ float sh[8];
+    float q = 0.f;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = __bfloat162float(__float2bfloat16_rn(xr[c]));
+        q += v * v;
+    }
+    for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sh[warp] = q;
+    __syncthreads();
+    float total = 0.f;
+    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) total += sh[i];
+    const float inv = 1.0f / sqrtf(total / (float) cols + eps);
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = __bfloat162float(__float2bfloat16_rn(xr[c]));
+        yr[c] = v * inv;
+    }
+}
+
 inline unsigned blocks(size_t total, int per) { return (unsigned) ((total + per - 1) / per); }
 
 }  // namespace
@@ -576,6 +826,7 @@ void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloa
                       cudaStream_t s) {
     float* xm = const_cast<float*>(x);   // read only: the in-place form is the other instance
     if (cols == 1024) layernorm_k<1024, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
+    else if (cols == 1536) layernorm_k<1536, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
     else layernorm_k<E, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
 }
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
@@ -664,6 +915,45 @@ void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream
 void launch_pool_finish(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k, float eps,
                         cudaStream_t s) {
     if (m > 0) pool_finish_k<<<blocks(m, 4), 128, 0, s>>>(x, bias, scale, y, m, k, eps);
+}
+
+
+void launch_muse_patch_rows(const uint8_t* rgb, int w, int gx, int gy, int patch, const int32_t* idx, __nv_bfloat16* rows,
+                            int r0, int count, cudaStream_t s) {
+    if (count > 0) muse_patch_rows_k<<<count, 256, 0, s>>>(rgb, w, gx, gy, patch, idx, rows, r0);
+}
+void launch_muse_embed(float* x, const float* pos, int n, int gx, int gy, const int32_t* idx, cudaStream_t s) {
+    if (n > 0) muse_embed_k<<<n, 256, 0, s>>>(x, pos, n, gx, gy, idx);
+}
+void launch_muse_rope(float* tab, int n, int gx, const int32_t* idx, cudaStream_t s) {
+    if (n > 0) muse_rope_k<<<blocks(n, 128), 128, 0, s>>>(tab, n, gx, idx);
+}
+void launch_muse_qkv(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n, int r0,
+                     int count, cudaStream_t s) {
+    if (count > 0) muse_qkv_k<<<count, 256, 0, s>>>(g, bias, rope, q, k, v, n, r0);
+}
+void launch_muse_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_start,
+                           int q_end, float scale_log2, cudaStream_t s) {
+    if (q_end <= q_start) return;
+    const dim3 grid(blocks((size_t) (q_end - q_start), BQ), MH);
+    muse_attention_k<MD><<<grid, 128, 0, s>>>(q, k, v, out, n, q_start, q_end, scale_log2);
+}
+void launch_muse_scatter(const float* x, float* out, const int32_t* idx, int n, int cols, cudaStream_t s) {
+    if (n > 0) muse_scatter_k<<<n, 256, 0, s>>>(x, out, idx, n, cols);
+}
+void launch_gelu_erf(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t s) {
+    if (count > 0) gelu_erf_k<<<blocks(count, 256), 256, 0, s>>>(x, y, count);
+}
+void launch_bf16_to_f32(const __nv_bfloat16* x, float* y, size_t count, cudaStream_t s) {
+    if (count > 0) bf16_to_f32_k<<<blocks(count, 256), 256, 0, s>>>(x, y, count);
+}
+void launch_muse_pixel_shuffle(const __nv_bfloat16* hidden, __nv_bfloat16* rows, int gx, int gy, int r0, int count,
+                               cudaStream_t s) {
+    (void) gy;
+    if (count > 0) muse_pixel_shuffle_k<<<count, 256, 0, s>>>(hidden, rows, gx, gy, r0);
+}
+void launch_muse_perception_norm(const float* x, float* y, int n, int cols, float eps, cudaStream_t s) {
+    if (n > 0) muse_perception_norm_k<<<n, 256, 0, s>>>(x, y, cols, eps);
 }
 
 }  // namespace basalt::vision

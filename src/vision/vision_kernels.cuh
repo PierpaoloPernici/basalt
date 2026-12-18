@@ -107,4 +107,39 @@ void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream
 void launch_pool_finish(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k, float eps,
                         cudaStream_t s);
 
+// The Muse Glimmer vision tower (muse_glimmerv): 14-pixel patches, two temporal taps (a still repeats its one frame),
+// 1536 wide, 16 heads of 96, window attention over 32 x 32 patches, axial 2D RoPE on the halves, bilinear 32 x 32
+// position table with zero padding, 2x2 pixel shuffle into a 2-layer erf-GELU adapter and a weightless RMS norm.
+/// rows[w] (bf16 [n][2 * 3 * 14 * 14], temporal then channel, row, column) for the window-order row w whose original
+/// raster patch is `idx[w]` (py * gx + px), from the w-pixel-wide picture `rgb`; both temporal taps are the still frame.
+void launch_muse_patch_rows(const uint8_t* rgb, int w, int gx, int gy, int patch, const int32_t* idx, __nv_bfloat16* rows,
+                            int r0, int count, cudaStream_t s);
+/// x[w] += the 32 x 32 position table bilinearly resampled (align_corners false, zero padding) at the reference's
+/// (row = idx[w] / gy, col = idx[w] % gy) coordinate on the gx x gy grid; n rows of 1536.
+void launch_muse_embed(float* x, const float* pos_table, int n, int gx, int gy, const int32_t* idx, cudaStream_t s);
+/// tab[w][d] = (cos, sin) for window-order row w and rotated half-pair d (0..47): d < 24 the patch's column + 1,
+/// d >= 24 its row + 1, each by 10000^(-(d % 24) / 24); n rows.
+void launch_muse_rope(float* tab, int n, int gx, const int32_t* idx, cudaStream_t s);
+/// g[c][3 * 1536] + bias, RoPE on the halves (dim d with d + 48), into fp16 head-major q, k, v [16][n][96] at rows
+/// r0 .. r0 + count.
+void launch_muse_qkv(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n, int r0,
+                     int count, cudaStream_t s);
+/// Non-causal full attention of queries [q_start, q_end) over keys [q_start, q_end) (one segment), 16 heads of 96;
+/// out [n][1536] bf16 at the absolute query rows.
+void launch_muse_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_start,
+                           int q_end, float scale_log2, cudaStream_t s);
+/// Reverse the window order: out[idx[w]] = x[w], rows of 1536.
+void launch_muse_scatter(const float* x, float* out, const int32_t* idx, int n, int cols, cudaStream_t s);
+/// y = bf16(gelu_erf(x)) for count values.
+void launch_gelu_erf(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t s);
+/// y[i] = float(x[i]) for count bf16 values.
+void launch_bf16_to_f32(const __nv_bfloat16* x, float* y, size_t count, cudaStream_t s);
+/// Pixel shuffle 2x2 for merged rows r0 .. r0 + count: rows[r][e * 4 + q] = hidden[((2*by+dy)*gw + 2*bx+dx)][e] with
+/// r = by * (gw / 2) + bx and q = dy * 2 + dx; hidden rows [gh * gw][1536] bf16 -> rows [count][6144] bf16.
+void launch_muse_pixel_shuffle(const __nv_bfloat16* hidden, __nv_bfloat16* rows, int gx, int gy, int r0, int count,
+                               cudaStream_t s);
+/// Weightless RMS norm of each row of x [n][cols] with eps, the input rounded to bf16 first as the reference's
+/// projection output is; y float.
+void launch_muse_perception_norm(const float* x, float* y, int n, int cols, float eps, cudaStream_t s);
+
 }  // namespace basalt::vision

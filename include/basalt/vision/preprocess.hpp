@@ -47,6 +47,10 @@ Image resize_bicubic_to(const Image& src, int w, int h);
 /// The canvas size for a w x h picture: a multiple of patch * merge, within [min_tokens, max_tokens] merged tokens.
 Size fit_size(int w, int h, const Geometry& g);
 
+/// The canvas size chosen by the aspect-ratio smart resize (the Muse Glimmer processor): the integer patch grid of
+/// patch * merge pixels closest to the input's aspect ratio under max_tokens merged tokens, at least 1 x 1.
+Size fit_size_ratio(int w, int h, int patch, int merge, int max_tokens);
+
 /// The picture resized to the `target` canvas, each side on its own (no padding).
 Image to_canvas(const Image& src, Size target);
 

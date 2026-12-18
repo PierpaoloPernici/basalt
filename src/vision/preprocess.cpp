@@ -115,6 +115,37 @@ Size fit_size(int w, int h, const Geometry& g) {
     return {(int) wb, (int) hb};
 }
 
+
+Size fit_size_ratio(int w, int h, int patch, int merge, int max_tokens) {
+    const double f = (double) (patch * merge);
+    if (w <= 0 || h <= 0 || f <= 0 || max_tokens <= 0) return {0, 0};
+    // the Muse Glimmer smart_resize: doubles, floor/ceil candidates, closest aspect ratio under the token cap
+    double ih = (double) h / f, iw = (double) w / f;
+    const double ratio = ih > 0 ? iw / ih : 1.0;
+    if (ih * iw > (double) max_tokens) {
+        ih = std::sqrt((double) max_tokens / ratio);
+        iw = ih * ratio;
+    }
+    const double hcs[2] = {std::floor(ih), std::ceil(ih)};
+    const double wcs[2] = {std::floor(iw), std::ceil(iw)};
+    double bh = 0, bw = 0, best = 0;
+    bool any = false;
+    for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 2; ++b) {
+            const double ch = hcs[a], cw = wcs[b];
+            if (ch < 1 || cw < 1 || ch * cw > (double) max_tokens) continue;
+            const double d = std::fabs(ch / cw - (double) h / (double) w);
+            if (!any || d < best || (d == best && (ch < bh))) {
+                any = true; best = d; bh = ch; bw = cw;
+            }
+        }
+    if (!any) {
+        bh = std::ceil(ih) >= 1 ? std::ceil(ih) : 1;
+        bw = std::ceil(iw) >= 1 ? std::ceil(iw) : 1;
+    }
+    return {(int) (bw * f), (int) (bh * f)};
+}
+
 namespace {
 
 double cubic(double x) {

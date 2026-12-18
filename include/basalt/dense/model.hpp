@@ -157,6 +157,7 @@ struct Options {
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     std::vector<uint64_t> layer_bytes;  ///< each layer's weight bytes in the pack (the server's weight map; empty: none)
     bool vision = false;                ///< requests may carry images
+    bool vision_video = true;           ///< requests may carry video groups through the shared patch preprocessor
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
     bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
     bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks (kernels::KvInt8::k8v5)
@@ -178,6 +179,10 @@ struct Options {
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
+    std::string vision_projector = "qwen3vl_merger";   ///< the projector type the file is opened as
+    int vision_patch = 16, vision_merge = 2, vision_min_tokens = 64, vision_max_tokens = 4096;
+    bool vision_ratio_resize = false;   ///< pick the canvas by aspect-ratio patch grid (not [min,max] rounding)
+    bool vision_picture_encoder = false; ///< the encoder reads the resized picture itself (encode_padded), not patch rows
     std::string arch;                   ///< the architecture name, for messages
 };
 

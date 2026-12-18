@@ -53,6 +53,14 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.kv_k8v5 = false;
     o.kv_resident = kv_resident;
     o.arch = kArch;
+    o.vision_projector = "muse_glimmerv";
+    o.vision_patch = 14;
+    o.vision_merge = 2;
+    o.vision_min_tokens = 0;
+    o.vision_max_tokens = 4096;
+    o.vision_ratio_resize = true;
+    o.vision_picture_encoder = true;
+    o.vision_video = false;   // video groups not ported yet
     (void) kv;   // the adapter accepts fp16 alone (model::check_kv)
     return o;
 }

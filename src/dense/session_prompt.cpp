@@ -59,6 +59,20 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
     vision::Image img;
     std::string err;
     if (!vision::decode_image(data, bytes, img, err)) return fail(err);
+    if (m_.o.vision_picture_encoder) {
+        const int patch = m_.o.vision_patch, merge = m_.o.vision_merge;
+        const vision::Size sz = m_.o.vision_ratio_resize
+                                    ? vision::fit_size_ratio(img.w, img.h, patch, merge, m_.o.vision_max_tokens)
+                                    : vision::fit_size(img.w, img.h, vision::Geometry{patch, merge, m_.o.vision_min_tokens,
+                                                                                      m_.o.vision_max_tokens});
+        if (sz.w <= 0 || sz.h <= 0) return fail(err + "the picture's canvas is invalid");
+        const vision::Image canvas = vision::to_canvas(img, sz);
+        const int nx = sz.w / (patch * merge), ny = sz.h / (patch * merge);
+        if (Result r = encode_picture(canvas, nx * ny, rows); !r.ok()) return r;
+        n_rows = (int) (rows.size() / (size_t) g_.n_embd);
+        grid = {nx, ny};
+        return {};
+    }
     const vision::Geometry geo;
     const vision::Size sz = vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;
@@ -73,8 +87,17 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
 Result Session::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
     std::string err;
-    if (!m_.vision_attach((w / 16) * (h / 16) / 4, err)) return fail(err);
+    const int f = m_.o.vision_patch * m_.o.vision_merge;
+    if (!m_.vision_attach((w / f) * (h / f), err)) return fail(err);
     if (!m_.encoder->encode(patches, vision::Size{w, h}, rows)) return fail("the vision encoder failed: " + m_.encoder->last_error());
+    return {};
+}
+
+Result Session::encode_picture(const vision::Image& img, int tokens, std::vector<float>& rows) {
+    if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
+    std::string err;
+    if (!m_.vision_attach(tokens, err)) return fail(err);
+    if (!m_.encoder->encode_padded(img, rows)) return fail("the vision encoder failed: " + m_.encoder->last_error());
     return {};
 }
 
