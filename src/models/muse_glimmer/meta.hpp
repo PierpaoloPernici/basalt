@@ -54,7 +54,7 @@ inline std::string validate_meta(const GgufFile& g) {
     if (sliding.size() != n || rope.size() != n)
         return std::string(kArch) + ": the layer patterns do not cover the layers";
     if (const MetaValue* t = g.get("tokenizer.ggml.tokens"))
-        if (t->count != (int64_t) key_u(g, "vocab_size")) return std::string(kArch) + ".vocab_size differs from the tokenizer";
+        if ((int64_t) t->count != (int64_t) key_u(g, "vocab_size")) return std::string(kArch) + ".vocab_size differs from the tokenizer";
     if (key_u(g, "vocab_size_padded") % 128 != 0) return std::string(kArch) + ".vocab_size_padded is not a multiple of 128";
     return {};
 }

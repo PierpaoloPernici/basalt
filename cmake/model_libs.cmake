@@ -439,9 +439,9 @@ target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
 endif()
 
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
-# The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
-# only model, so the stack is built with it
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_MUSE_GLIMMER)
+# The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the models built on it; the stack is built
+# with a model that uses it
 add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dense/forward.cpp
   src/dense/forward_batch.cpp src/dense/forward_chunk.cpp src/dense/forward_draft.cpp src/dense/session.cpp
   src/dense/session_decode.cpp src/dense/session_draft.cpp src/dense/session_prompt.cpp src/dense/session_state.cpp
@@ -617,6 +617,10 @@ if(BUILD_TESTING)
   target_link_libraries(glm5next_adapter_test PRIVATE model_glm5next model_file grammar ${_gpu_runtime_target})
   basalt_cpu_test(NAME glm5next_adapter COMMAND glm5next_adapter_test)
 endif()
+endif()
+
+if(BASALT_MODEL_MUSE_GLIMMER)
+  include(src/models/muse_glimmer/muse_glimmer.cmake)
 endif()
 
 if(BASALT_MODEL_QWEN35MOE)
