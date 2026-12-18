@@ -193,6 +193,9 @@ struct Options {
     bool vision_video_raster = false;    ///< video patch rows in raster order
     bool vision_video_first_frame_ts = false; ///< video timestamps use the pair's first frame
     int vision_video_max_frames = 768;   ///< video default frame cap
+    bool vision_use_ij_pos_encoding = false; ///< image patch position resampling uses (row, col) order
+    int vision_video_compression_ratio = 1;  ///< spatial compression of video features before pixel shuffle
+    bool vision_encoding_given = false;      ///< the two fields above override the projector file's values
     std::string arch;                   ///< the architecture name, for messages
 };
 
