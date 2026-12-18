@@ -27,12 +27,23 @@ public:
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "muse_glimmer"}; }
     // the pack's tokenizer.json names the o200k split `inkling2` and sets ignore_merges
     PreTokenizer pretokenizer() const override { return {"inkling2", pretok_inkling2, true}; }
-    // the template's Atem tool-call dialect is the server dialect's (serve/models/muse_glimmer.py); the grammar form is
-    // left empty for now
-    program::grammar::ToolForm tool_form() const override { return {}; }
-    // the turn and media placeholders of the Atem template
+    // the template's Atem tool-call dialect (serve/models/muse_glimmer.py reads the same form)
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm f;
+        f.call_open = "<atem:function_calls>\n";
+        f.call_close = "</atem:function_calls>";
+        f.fn_open = "<atem:invoke name=\"";
+        f.fn_mid = "\">\n";
+        f.fn_close = "</atem:invoke>\n";
+        f.param_open = "<atem:parameter name=\"";
+        f.param_mid_text = f.param_mid_value = "\">";
+        f.param_close = "</atem:parameter>\n";
+        f.trigger = "<atem:function_calls>";
+        return f;
+    }
+    // the Atem turn and media placeholders; <|eot|> and <|end_of_text|> end the turn (<|eom|> only a block)
     model::TokenNames token_names() const override {
-        return {{"<|eot|>", "<|eom|>", "<|end_of_text|>"}, "<|start|>", "<|patch|>", "<|video|>", "", ""};
+        return {{"<|end_of_text|>", "<|eot|>"}, "<|start|>", "<|patch|>", "<|video|>", "assistant", "system"};
     }
     // one card only for now
     program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
