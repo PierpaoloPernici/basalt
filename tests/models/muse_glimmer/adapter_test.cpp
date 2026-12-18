@@ -3,10 +3,15 @@
 #include "models/muse_glimmer/adapter.hpp"
 #include "models/muse_glimmer/meta.hpp"
 
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cstdio>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -26,7 +31,7 @@ void check(bool ok, const char* what) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::unique_ptr<model::ModelAdapter> a = muse_glimmer::make_adapter();
     check(a != nullptr, "make_adapter() returns an adapter");
     if (!a) return 1;
@@ -41,6 +46,50 @@ int main() {
     const model::TokenNames n = ad.token_names();
     check(n.turn == "<|start|>" && n.image_pad == "<|patch|>" && n.video_pad == "<|video|>",
           "the Atem turn and media placeholders");
+    // The pack's metadata, geometry and per-layer window / NoPE flags when a pack is given (argument or
+    // BASALT_MUSE_GLIMMER_PACK); the meta JSON is all this reads, no GPU.
+    const char* env = std::getenv("BASALT_MUSE_GLIMMER_PACK");
+    const std::string pack = argc > 1 ? argv[1] : env ? env : "";
+    if (!pack.empty()) {
+        core::ModelFile file;
+        std::string err;
+        if (!file.open(pack, err) || !file.load_meta(err) || !file.register_gguf_view(err)) {
+            std::printf("FAIL: %s: %s\n", pack.c_str(), err.c_str());
+            ++g_failures;
+        } else {
+            const GgufFile gg(pack);
+            check(muse_glimmer::validate_meta(gg).empty(), "the pack's metadata validates");
+            const model::ModelDesc d = muse_glimmer::describe_meta(gg);
+            check(d.arch == "muse_glimmer" && d.n_layers == 52 && d.n_embd == 6656 && d.n_vocab == 202048 &&
+                      d.context_length == 1048576, "the pack's shape is 52 layers, 6656 wide, 202048 vocabulary");
+            dense::Geometry g = muse_glimmer::geometry(gg, err);
+            check(err.empty(), "the pack's geometry is accepted");
+            const float mult = 0.1961161345f;
+            check(g.n_layers == 52 && g.n_embd == 6656 && g.n_ff == 19968 && g.n_head == 32 && g.n_kv == 2 &&
+                      g.head_dim == 128 && g.eps == 1e-5f && g.post_eps == 1e-8f && g.logit_softcap == 20.0f &&
+                      std::fabs(g.output_mult - mult) < 1e-5f && g.embed_norm && g.rope.rot == 128 &&
+                      g.rope.theta == 500000.0f, "the geometry carries the model's epsilons, head width and logits' cap");
+            check((int) g.kinds.size() == 52 &&
+                      std::all_of(g.kinds.begin(), g.kinds.end(), [](dense::Mixer k) { return k == dense::Mixer::Attention; }),
+                  "every layer is an attention layer");
+            const std::vector<muse_glimmer::LayerFlags> f = muse_glimmer::layer_flags(gg);
+            int swa = 0, full = 0;
+            bool flags_ok = (int) f.size() == 52;
+            for (int il = 0; il < 52 && flags_ok; ++il) {
+                const bool is_full = il % 4 == 3;
+                flags_ok = flags_ok && (f[(size_t) il].window == (is_full ? 0 : 2048)) && (f[(size_t) il].rope == !is_full);
+                (is_full ? full : swa)++;
+            }
+            check(flags_ok && swa == 39 && full == 13, "39 sliding-window layers (window 2048) and 13 NoPE full layers");
+            dense::BlockDrafter bd;
+            err.clear();
+            check(muse_glimmer::block_meta(gg, bd, g.n_embd, g.n_layers, err), "the pack's DFlash 2 block drafter shape");
+            check(bd.present && bd.block == 16 && bd.mask_id == 201818 && bd.conv_group == 16 && bd.rank == 256 &&
+                      bd.top_k == 16 && bd.window == 2048 && bd.n_head == 32 && bd.n_kv == 8 && bd.head_dim == 128 &&
+                      bd.target_layers == std::vector<int>({1, 13, 25, 37, 49}) && bd.layers.size() == 5,
+                  "the drafter is 5 blocks, 16 rows, window 2048, selector rank 256 top-16, target layers 1,13,25,37,49");
+        }
+    }
     if (g_failures) {
         std::printf("ADAPTER: %d failure(s)\n", g_failures);
         return 1;
