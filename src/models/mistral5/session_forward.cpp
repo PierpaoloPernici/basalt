@@ -100,7 +100,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
 }
 
 void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
-    if (rows > kRows) {   // a prompt chunk: the tensor cores
+    if (w.prompt_slice || rows > kRows) {   // a prompt chunk: the tensor cores
         prompt_->mx8(m, x, rows, y, stream_);
         return;
     }
@@ -119,7 +119,7 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
 
 void Session::dense(Work& w, const Dense& m, const float* x, int rows, float* y) {
     if (m.type == kWeightBF16) {
-        bf16(reinterpret_cast<const uint16_t*>(m.w), m.rows, m.K, x, rows, y, m.rows);
+        bf16(w, reinterpret_cast<const uint16_t*>(m.w), m.rows, m.K, x, rows, y, m.rows);
         return;
     }
     const Mx8 mx{m.w, m.rows, m.K, m.type};
@@ -127,7 +127,7 @@ void Session::dense(Work& w, const Dense& m, const float* x, int rows, float* y)
 }
 
 void Session::mx8_relu2(Work& w, const Mx8& m, float* x, int rows, float* y) {
-    if (rows > kRows) {
+    if (w.prompt_slice || rows > kRows) {
         relu2(x, x, (int64_t) rows * m.K, g_.clamp, stream_);
         mx8(w, m, x, rows, y);
         return;
@@ -136,8 +136,8 @@ void Session::mx8_relu2(Work& w, const Mx8& m, float* x, int rows, float* y) {
     mx8(w, m, x, rows, y, false);
 }
 
-void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
-    if (rows > kRows) {
+void Session::bf16(Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
+    if (work.prompt_slice || rows > kRows) {
         prompt_->bf16(w, n_out, K, x, rows, y, ld_y, stream_);
         return;
     }
@@ -153,7 +153,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, const B
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     mx8(w, b.gdp.in, w.xa, rows, w.proj);
     if (segs) {   // a batch window: each segment from its session's state, its rows into that session's records
-        bf16(b.gdp.ab.w, abw, E, w.xa, rows, w.ab, abw);
+        bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, w.ab, abw);
         gdp_conv_segs(w.proj, P, b.gdp.conv, segs, (int64_t) b.state * (s.conv - 1) * cc, rows, s, w.conv, stream_);
         gdp_prep(w.conv, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
         gdp_scan_segs(w.conv, w.ab, abw, segs, (int64_t) b.state * (int64_t) sf, rows, s, w.go, stream_);
@@ -164,7 +164,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, const B
         return;
     }
     float* ab = window ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
-    bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
+    bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
@@ -180,7 +180,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, const B
         gdp_prep(w.conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);
         gdp_scan(w.conv, ab, abw, st, st, rows, s, w.go, stream_);
     }
-    if (rows > kRows) {
+    if (!window) {   // a prompt slice: fp32 activations for the tensor cores
         gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, stream_);
         mx8(w, b.gdp.out, w.gn, rows, w.upd);
     } else {
@@ -203,9 +203,9 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, s.idx_wk, x, rows, w.kw_wk);
         cudaMemcpy2DAsync(w.kw, (size_t) kwr * 4, w.kw_wk, (size_t) g_.idx_dim * 4, (size_t) g_.idx_dim * 4,
                           (size_t) rows, cudaMemcpyDeviceToDevice, stream_);
-        bf16(reinterpret_cast<const uint16_t*>(s.idx_w.w), g_.idx_heads, E, x, rows, w.kw + g_.idx_dim, kwr);
+        bf16(w, reinterpret_cast<const uint16_t*>(s.idx_w.w), g_.idx_heads, E, x, rows, w.kw + g_.idx_dim, kwr);
     } else {
-        bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
+        bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     }
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
@@ -263,7 +263,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
     dense(w, mw.lat_down, x, rows, w.lat);
-    if (rows > kRows) {   // a prompt chunk: every expert on the card or staged
+    if (w.prompt_slice || rows > kRows) {   // a prompt chunk: every expert on the card or staged
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         decode_experts(w, mw, rows, ring);
@@ -272,7 +272,8 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
     const int LT = g_.n_latent, k = g_.n_used;
-    if (rows <= kRows && ring && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
+    if (!w.prompt_slice && rows <= kRows && ring && m_.experts()->off_card())
+        m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     dense(w, mw.lat_up, w.latn, rows, out);
 }

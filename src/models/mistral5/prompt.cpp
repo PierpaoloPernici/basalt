@@ -63,6 +63,7 @@ PromptPlan plan_prompt(const Geometry& g, int rows, int64_t context, uint8_t* ba
 
     w = Work{};
     w.R = rows;
+    w.prompt_slice = true;
     w.score_cap = std::max<int64_t>((int64_t) std::min(rows, kRows) * context, rows > kRows ? (int64_t) 1 << 24 : 0);
     w.pass = (int) std::min<int64_t>(rows, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
 

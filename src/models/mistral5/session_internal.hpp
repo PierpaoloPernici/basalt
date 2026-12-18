@@ -31,6 +31,7 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
     int R = 0;
+    bool prompt_slice = false;   ///< the prompt path's Work: its products run there however few rows a chunk has
     float *streams = nullptr;                                   // [R][kStreams][E]
     float *xa = nullptr, *xr = nullptr, *xf = nullptr;          // the mixer's, the routed experts' and the shared expert's input
     float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
@@ -186,7 +187,7 @@ private:
     // relu2 of x [rows][m.K] then the product: a decode window quantizes in the same launch as the activation.
     void mx8_relu2(Work& w, const Mx8& m, float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
-    void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
+    void bf16(Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     /// y [rows][m.rows] = x [rows][m.K] . m^T, m BF16 or Q8_0/MXFP8.
     void dense(Work& w, const Dense& m, const float* x, int rows, float* y);
     /// One block over `rows` rows; `segs` (device): a batch window's segments, whose sessions' states the stateful layers
