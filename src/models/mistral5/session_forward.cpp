@@ -146,8 +146,8 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, const B
         gdp_scan_segs(w.conv, w.ab, abw, segs, (int64_t) b.state * (int64_t) sf, rows, s, w.go, stream_);
         gdp_records(w.proj, P, w.conv, w.ab, abw, segs, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw, rows, s,
                     stream_);
-        gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, stream_);
-        mx8(w, b.gdp.out, w.gn, rows, w.upd);
+        gdp_gate_norm_q8_1(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.xq, stream_);
+        mx8(w, b.gdp.out, w.gn, rows, w.upd, false);
         return;
     }
     float* ab = window ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
