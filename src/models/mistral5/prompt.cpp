@@ -158,6 +158,7 @@ PromptPath::~PromptPath() {
     free_all();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
+    if (bounds1_h_) cudaFreeHost(bounds1_h_);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (copy_) cudaStreamDestroy(copy_);
@@ -173,8 +174,11 @@ bool PromptPath::init(std::string& err) {
             err = "cannot create the prompt's events";
             return false;
         }
-    if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess) {
-        io_h_ = nullptr;
+    if (cudaHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &bounds1_h_, (size_t) kBoundsSlots * 2 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        if (bounds1_h_) cudaFreeHost(bounds1_h_);
+        if (io_h_) cudaFreeHost(io_h_);
+        io_h_ = bounds1_h_ = nullptr;
         err = "cannot pin the prompt's staging";
         return false;
     }
@@ -240,6 +244,7 @@ void PromptPath::free_all() {
     bufs_.clear();
     if (staging_) cudaFree(staging_);
     staging_ = nullptr;
+    bounds1_rows_ = -1;
     stage_n_ = 0;
     *w_ = Work{};
 }
@@ -404,8 +409,13 @@ void PromptPath::start(cudaStream_t st) {
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
     if (loaded_.insert({m.type, m.rows}).second) mmq::load(m.type, m.rows);
-    const int32_t b[2] = {0, rows};
-    cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);   // pageable: copied before the call returns
+    if (bounds1_rows_ != rows) {
+        int32_t* slot = bounds1_h_ + (size_t) (bounds1_slot_++ % kBoundsSlots) * 2;
+        slot[0] = 0;
+        slot[1] = rows;
+        cudaMemcpyAsync(bounds1_, slot, 8, cudaMemcpyHostToDevice, st);
+        bounds1_rows_ = rows;
+    }
     mmq::quantize(x, nullptr, xq_, m.type, m.K, m.K, rows, st);
     mmq::Product p;
     p.w = m.w;
