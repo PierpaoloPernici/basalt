@@ -54,8 +54,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 - **Prompt:** a read longer than 320 rows (32 with every expert on the card) runs in chunks of up to 16,384 rows, the
   chunks of a pass block by block. The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores
-  (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the int8 tensor cores against their
-  MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run as decode windows.
+  (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the FP8 block-scaled tensor cores
+  (their MXFP4 codes widened to E4M3 and the squared ReLU quantized as the tile leaves the accumulators); the
+  DeltaProduct state is kept as the rows go. Shorter reads run as decode windows.
 - **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
   rows beside it: drafting gives plain decoding's tokens.
