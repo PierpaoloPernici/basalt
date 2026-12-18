@@ -66,7 +66,7 @@ size_t Session::cells_bytes(int64_t positions) const {
     if (positions <= 0) return 0;
     size_t per_pos = 0;
     for (const SdsaCache& c : caches_) per_pos += kv_row_bytes(c.fmt) + kIdxRowBytes;
-    if (m_.mtp()) per_pos += kv_row_bytes(KvFmt::Bf16) + kIdxRowBytes;
+    if (m_.mtp()) per_pos += kv_row_bytes(mtp_cache_.fmt) + kIdxRowBytes;
     return (size_t) positions * per_pos;
 }
 

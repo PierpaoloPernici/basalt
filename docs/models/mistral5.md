@@ -74,7 +74,9 @@ layer on a 32 GB card), placed by the shared expert tier.
   give them back before the conversation decodes.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer keeps one FP8 row of 528
   bytes and one indexer row of 132 bytes a position, about 5.3 KB a position in all. 262,144 positions take about 1.4 GB.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8; `--kv nvfp4` stores
+  Hadamard-rotated K/V as E2M1 with per-16 E4M3 scales (288 bytes a layer, keeping the FP8 indexer at 132 bytes, about 3.4 KB
+  a position; also quantizes the MTP layer's cache).
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs.
 
@@ -93,13 +95,11 @@ tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS
 - `--max-context N`: default 32,768, up to 1,048,576.
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
-- `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv fp8|int8|nvfp4`: the attention cache's rows (default fp8).
 
 ## GGUF-converted Q8_0 dense pack
 
 A pack converted from a GGUF source keeps GGUF-style metadata and tensor names: dense projections and the head are
 Q8_0 (type 8), the routed experts are MXFP4 in separate `experts` and `mtp/experts` sections, and the MTP tensors sit
-in `gguf`. The model reads it alongside the release pack; that pack has no image encoder in the file, so leave
-`--vision` off. On a 32 GB card whose RAM holds every expert, set `--resident-budget-gib 48`: the experts' homes are
-then in RAM and the card holds copies, which the prompt path lends and takes back. With the card's homes fixed, a
-prompt chunk has no room for the staging of the experts left off the card.
+in `gguf`. The model reads it alongside the release pack; the image encoder is a separate sidecar file this engine does
+not read, so leave `--vision` off.
