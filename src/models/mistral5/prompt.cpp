@@ -26,7 +26,7 @@ namespace {
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
-constexpr int kTypeMxfp4 = 39, kTypeMxfp8 = 46;
+constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
@@ -264,13 +264,13 @@ void PromptPath::start(cudaStream_t st) {
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    if (loaded_.insert({kTypeMxfp8, m.rows}).second) mmq::load(kTypeMxfp8, m.rows);
+    if (loaded_.insert({m.type, m.rows}).second) mmq::load(m.type, m.rows);
     const int32_t b[2] = {0, rows};
     cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);   // pageable: copied before the call returns
-    mmq::quantize(x, nullptr, xq_, kTypeMxfp8, m.K, m.K, rows, st);
+    mmq::quantize(x, nullptr, xq_, m.type, m.K, m.K, rows, st);
     mmq::Product p;
     p.w = m.w;
-    p.type = kTypeMxfp8;
+    p.type = m.type;
     p.w_rows = m.rows;
     p.w_cols = m.K;
     p.expert_bytes = 0;

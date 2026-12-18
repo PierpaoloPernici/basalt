@@ -91,7 +91,25 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
         return;
     }
     if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
-    bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    if (m.type == kWeightQ8_0) {
+        const size_t xrow = bk::native_q8_1_bytes((int) m.K, 1);   // native Q8_0 MMVQ takes up to 8 columns
+        for (int r0 = 0; r0 < rows; r0 += 8) {
+            const int n = std::min(8, rows - r0);
+            bk::native_q8_0_mmvq(m.w, static_cast<const uint8_t*>(w.xq) + (size_t) r0 * xrow,
+                                 y + (size_t) r0 * m.rows, (int) m.K, (int) m.rows, n, stream_);
+        }
+    } else {
+        bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    }
+}
+
+void Session::dense(Work& w, const Dense& m, const float* x, int rows, float* y) {
+    if (m.type == kWeightBF16) {
+        bf16(reinterpret_cast<const uint16_t*>(m.w), m.rows, m.K, x, rows, y, m.rows);
+        return;
+    }
+    const Mx8 mx{m.w, m.rows, m.K, m.type};
+    mx8(w, mx, x, rows, y);
 }
 
 void Session::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
@@ -136,10 +154,18 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                         bool keys_only) {
     const int E = g_.n_embd;
-    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
+    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
+    const int64_t kwr = ((int64_t) g_.idx_dim + g_.idx_heads + 15) / 16 * 16;
     mx8(w, s.qkv, x, rows, w.proj);
     kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, stream_);
-    bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
+    if (s.idx_wk.w) {
+        mx8(w, s.idx_wk, x, rows, w.kw_wk);
+        cudaMemcpy2DAsync(w.kw, (size_t) kwr * 4, w.kw_wk, (size_t) g_.idx_dim * 4, (size_t) g_.idx_dim * 4,
+                          (size_t) rows, cudaMemcpyDeviceToDevice, stream_);
+        bf16(reinterpret_cast<const uint16_t*>(s.idx_w.w), g_.idx_heads, E, x, rows, w.kw + g_.idx_dim, kwr);
+    } else {
+        bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
+    }
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
         mx8(w, s.idx_q, w.xln, rows, w.iq);
@@ -178,11 +204,11 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool 
 }
 
 void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
-    bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+    dense(w, mw.lat_down, x, rows, w.lat);
     if (rows > kRows) {   // a prompt chunk: every expert on the card or staged
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
@@ -191,10 +217,10 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 }
 
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    const int LT = g_.n_latent, k = g_.n_used;
     if (rows <= kRows && ring && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    dense(w, mw.lat_up, w.latn, rows, out);
 }
 
 // A window's experts: the card's from the tier's table, those off it rung through the doorbell (merged by moe_finish).

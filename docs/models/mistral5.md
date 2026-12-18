@@ -94,3 +94,12 @@ tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+
+## GGUF-converted Q8_0 dense pack
+
+A pack converted from a GGUF source keeps GGUF-style metadata and tensor names: dense projections and the head are
+Q8_0 (type 8), the routed experts are MXFP4 in separate `experts` and `mtp/experts` sections, and the MTP tensors sit
+in `gguf`. The model reads it alongside the release pack; that pack has no image encoder in the file, so leave
+`--vision` off. On a 32 GB card whose RAM holds every expert, set `--resident-budget-gib 48`: the experts' homes are
+then in RAM and the card holds copies, which the prompt path lends and takes back. With the card's homes fixed, a
+prompt chunk has no room for the staging of the experts left off the card.

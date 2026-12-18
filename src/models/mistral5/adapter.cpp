@@ -50,6 +50,12 @@ public:
         p.ignore_merges = true;
         return p;
     }
+    // The community converter names Tekken's pre-tokenizer after the GGUF's own name.
+    std::vector<PreTokenizer> pretokenizers() const override {
+        PreTokenizer p = pretokenizer(), t = p;
+        t.name = "tekken";
+        return {p, t};
+    }
     // one card, or the experts' blocks of layers on peer cards
     program::GpuModes gpu_modes() const override { return {2, 0, 0}; }
     int max_slots() const override { return 1; }

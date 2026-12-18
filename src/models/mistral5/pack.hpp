@@ -19,6 +19,7 @@ enum class Kind : int { Gdp, Sdsa, Mlp };
 /// the sublayer index the pack names its tensors by (blk.<layer>.*).
 struct Block {
     int layer = 0;
+    int tensor_layer = -1;   ///< the blk.<n> prefix when the pack's blocks differ from the sublayer index
     Kind kind = Kind::Gdp;
     int moe = -1;   ///< the MoE layer's index among the experts' layers (-1: none)
 };
@@ -75,14 +76,13 @@ struct ExpertLayer {
 struct Pack {
     core::ModelFile file;
     Geometry geo;
+    bool gguf_layout = false;   ///< GGUF-style keys and names (the community Q8_0 pack), else Basalt's own converter layout
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;      ///< per MoE layer, the MTP block's last when it has one
     core::FileRange experts_range;
 
-    const TensorRef* find(const std::string& n) const {
-        auto it = tensors.find(n);
-        return it == tensors.end() ? nullptr : &it->second;
-    }
+    /// Exact tensor name, or the GGUF layout's name for an engine name.
+    const TensorRef* find(const std::string& n) const;
 };
 
 /// The blocks of a layer pattern (M, *, - and E letters); false with `err` on a letter or order this engine does not run.

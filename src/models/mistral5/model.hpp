@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -19,16 +20,24 @@ namespace basalt::models::mistral5 {
 constexpr int64_t kDefaultContext = 32768;
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
+constexpr int kWeightF32 = 0, kWeightQ8_0 = 8, kWeightBF16 = 30, kWeightMxfp8 = 46;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// A dense matrix (MXFP8 type 46 or Q8_0 type 8) [rows][K] on the card.
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    int type = kWeightMxfp8;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
     const uint16_t* w = nullptr;
     int64_t rows = 0, K = 0;
+};
+/// A matrix the packs store either BF16 or Q8_0 (the router's latent projections in the Q8_0 pack).
+struct Dense {
+    const uint8_t* w = nullptr;
+    int64_t rows = 0, K = 0;
+    int type = kWeightBF16;
 };
 /// A block's port on the residual streams: its read logits, its write logits and its retention logits (kStreams each).
 struct Ports {
@@ -37,7 +46,9 @@ struct Ports {
 
 struct SdsaWeights {
     Mx8 qkv, out, idx_q;
+    Mx8 idx_wk;    ///< the indexer's key projection in a Q8_0 pack (kIdxDim rows)
     Bf16 idx_kw;   ///< the indexer's key projection (kIdxDim rows), its head weights, zero rows to a multiple of 16
+    Bf16 idx_w;    ///< the indexer's head weights in a Q8_0 pack (kIdxHeads rows)
     const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
 };
 struct GdpWeights {
@@ -48,7 +59,8 @@ struct GdpWeights {
 struct MoeWeights {
     int layer = -1;   ///< the experts' layer (the tier's index)
     const float *read = nullptr, *norm = nullptr, *bias = nullptr, *lat_norm = nullptr;
-    Bf16 router, lat_down, lat_up;
+    Bf16 router;
+    Dense lat_down, lat_up;
     Mx8 sh_up, sh_down;
 };
 struct BlockWeights {
@@ -110,7 +122,14 @@ public:
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
+    bool mx8_fused(const std::string& name, const std::vector<std::pair<std::string, int64_t>>& parts, int64_t rows,
+                   int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
+    bool bf16_fused(const std::string& name, const std::vector<std::pair<std::string, int64_t>>& parts, int64_t rows,
+                    int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
+    bool dense(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Dense& m, std::string& err);
+    float* f32_fused(const std::string& name, const std::vector<std::pair<std::string, uint64_t>>& parts, uint64_t floats,
+                     core::LoadPlan& reads, int file, std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);

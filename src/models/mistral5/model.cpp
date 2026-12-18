@@ -26,11 +26,15 @@ namespace {
 
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
-constexpr int kTypeF32 = 0;
-constexpr int kTypeBF16 = 30;
-constexpr int kTypeMxfp8 = 46;
 
-uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+uint64_t mx8_bytes(int type, int64_t rows, int64_t K) {
+    return type == kWeightQ8_0 ? (uint64_t) rows * (uint64_t) (K / 32) * 34
+                               : (uint64_t) rows * (uint64_t) (K / 128) * 132;
+}
+
+bool mx8_ok(int type, int64_t K) {
+    return (type == kWeightMxfp8 && K % 128 == 0) || (type == kWeightQ8_0 && K % 32 == 0);
+}
 
 }  // namespace
 
@@ -61,7 +65,7 @@ void* Mistral5Model::device_buf(uint64_t bytes) {
 
 float* Mistral5Model::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
+    if (!t || t->type != kWeightF32 || t->bytes != floats * 4) {
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
         return nullptr;
     }
@@ -83,8 +87,11 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
                         std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    const bool q8 = t && t->type == kWeightQ8_0;
+    const bool ok = t && (q8 || t->type == kWeightMxfp8) && mx8_ok(t->type, K) && rows % 16 == 0 &&
+                    t->bytes == mx8_bytes(t->type, rows, K);
+    if (!ok) {
+        err = name + (t ? " is neither MXFP8 nor Q8_0 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
     void* p = device_buf(t->bytes);
@@ -99,15 +106,61 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
+    m = {static_cast<const uint8_t*>(p), rows, K, t->type};
     weight_bytes_ += t->bytes;
+    return true;
+}
+
+bool Mistral5Model::mx8_fused(const std::string& name, const std::vector<std::pair<std::string, int64_t>>& parts,
+                              int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err) {
+    int type = -1;
+    uint64_t total = 0;
+    int64_t sum_rows = 0;
+    for (const auto& [src, n] : parts) {
+        const TensorRef* t = pack_.find(src);
+        if (!t || (t->type != kWeightMxfp8 && t->type != kWeightQ8_0) || !mx8_ok(t->type, K) || n % 16 ||
+            t->bytes != mx8_bytes(t->type, n, K)) {
+            err = src + (t ? " is neither an MXFP8 nor Q8_0 source" : " is missing");
+            return false;
+        }
+        if (type < 0) type = t->type;
+        else if (t->type != type) {
+            err = name + ": mixed matrix formats in a fused product";
+            return false;
+        }
+        total += t->bytes;
+        sum_rows += n;
+    }
+    if (parts.empty() || sum_rows != rows || total != mx8_bytes(type, rows, K)) {
+        err = name + ": fused parts do not make [" + std::to_string(rows) + "][" + std::to_string(K) + "]";
+        return false;
+    }
+    void* p = device_buf(total);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    uint64_t off = 0;
+    for (const auto& [src, n] : parts) {
+        const TensorRef* t = pack_.find(src);
+        core::LoadItem it;
+        it.file = file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        it.dev = static_cast<uint8_t*>(p) + off;
+        it.device = device_;
+        reads.add(it);
+        off += t->bytes;
+    }
+    m = {static_cast<const uint8_t*>(p), rows, K, type};
+    weight_bytes_ += total;
     return true;
 }
 
 bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m,
                          std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * K * 2) {
+    if (!t || t->type != kWeightBF16 || t->bytes != (uint64_t) rows * K * 2) {
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
@@ -128,6 +181,109 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
     return true;
 }
 
+bool Mistral5Model::bf16_fused(const std::string& name, const std::vector<std::pair<std::string, int64_t>>& parts,
+                               int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err) {
+    uint64_t total = 0;
+    int64_t sum_rows = 0;
+    for (const auto& [src, n] : parts) {
+        const TensorRef* t = pack_.find(src);
+        if (!t || t->type != kWeightBF16 || t->bytes != (uint64_t) n * K * 2) {
+            err = src + (t ? " is not BF16 of its rows" : " is missing");
+            return false;
+        }
+        total += t->bytes;
+        sum_rows += n;
+    }
+    if (parts.empty() || sum_rows != rows || total != (uint64_t) rows * K * 2) {
+        err = name + ": fused BF16 parts do not make [" + std::to_string(rows) + "][" + std::to_string(K) + "]";
+        return false;
+    }
+    void* p = device_buf(total);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    uint64_t off = 0;
+    for (const auto& [src, n] : parts) {
+        const TensorRef* t = pack_.find(src);
+        core::LoadItem it;
+        it.file = file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        it.dev = static_cast<uint8_t*>(p) + off;
+        it.device = device_;
+        reads.add(it);
+        off += t->bytes;
+    }
+    m = {static_cast<const uint16_t*>(p), rows, K};
+    weight_bytes_ += total;
+    return true;
+}
+
+bool Mistral5Model::dense(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Dense& m,
+                          std::string& err) {
+    const TensorRef* t = pack_.find(name);
+    uint64_t want = 0;
+    if (t && t->type == kWeightBF16) want = (uint64_t) rows * K * 2;
+    else if (t && t->type == kWeightQ8_0 && K % 32 == 0) want = mx8_bytes(t->type, rows, K);
+    else if (t && t->type == kWeightMxfp8 && K % 128 == 0) want = mx8_bytes(t->type, rows, K);
+    if (!t || want == 0 || t->bytes != want) {
+        err = name + (t ? " is not a dense matrix of its shape" : " is missing");
+        return false;
+    }
+    void* p = device_buf(t->bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.dev = p;
+    it.device = device_;
+    reads.add(it);
+    m = {static_cast<const uint8_t*>(p), rows, K, t->type};
+    weight_bytes_ += t->bytes;
+    return true;
+}
+
+float* Mistral5Model::f32_fused(const std::string& name, const std::vector<std::pair<std::string, uint64_t>>& parts,
+                                 uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
+    uint64_t total = 0;
+    for (const auto& [src, bytes] : parts) {
+        const TensorRef* t = pack_.find(src);
+        if (!t || t->type != kWeightF32 || t->bytes != bytes) {
+            err = src + (t ? " is not F32 of its bytes" : " is missing");
+            return nullptr;
+        }
+        total += t->bytes;
+    }
+    if (parts.empty() || total != floats * 4) {
+        err = name + ": fused F32 parts do not make " + std::to_string(floats) + " values";
+        return nullptr;
+    }
+    void* p = device_buf(total);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return nullptr;
+    }
+    uint64_t off = 0;
+    for (const auto& [src, bytes] : parts) {
+        const TensorRef* t = pack_.find(src);
+        core::LoadItem it;
+        it.file = file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        it.dev = static_cast<uint8_t*>(p) + off;
+        it.device = device_;
+        reads.add(it);
+        off += t->bytes;
+    }
+    weight_bytes_ += total;
+    return static_cast<float*>(p);
+}
+
 bool Mistral5Model::ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err) {
     const std::string n = b + port;
     return (p.read = small(n + "_read", kStreams, reads, file, err)) && (p.write = small(n + "_write", kStreams, reads, file, err)) &&
@@ -138,13 +294,23 @@ bool Mistral5Model::sdsa(const std::string& b, core::LoadPlan& reads, int file, 
     const Geometry& g = pack_.geo;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.head_dim;
     const int64_t kw_rows = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
-    return mx8(b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err) && mx8(b + "attn_out", E, qd, reads, file, w.out, err) &&
-           mx8(b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
-           bf16(b + "idx_kw", kw_rows, E, reads, file, w.idx_kw, err) &&
-           (w.q_norm = small(b + "idx_q_norm", (uint64_t) E, reads, file, err)) &&
-           (w.q_norm_b = small(b + "idx_q_norm_b", (uint64_t) E, reads, file, err)) &&
-           (w.k_norm = small(b + "idx_k_norm", (uint64_t) g.idx_dim, reads, file, err)) &&
-           (w.k_norm_b = small(b + "idx_k_norm_b", (uint64_t) g.idx_dim, reads, file, err));
+    const bool split_kw = pack_.gguf_layout;
+    const bool ok = !split_kw
+        ? mx8(b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err)
+        : mx8_fused(b + "attn_qkv", {{b + "attn_q.weight", qd}, {b + "attn_k.weight", g.head_dim},
+                                     {b + "attn_v.weight", g.head_dim}},
+                    qd + 2 * g.head_dim, E, reads, file, w.qkv, err);
+    if (!ok || !mx8(b + "attn_out", E, qd, reads, file, w.out, err) ||
+        !mx8(b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) ||
+        (split_kw ? (!mx8(b + "idx_wk", g.idx_dim, E, reads, file, w.idx_wk, err) ||
+                     !bf16(b + "idx_w", g.idx_heads, E, reads, file, w.idx_w, err))
+                  : !bf16(b + "idx_kw", kw_rows, E, reads, file, w.idx_kw, err)) ||
+        !(w.q_norm = small(b + "idx_q_norm", (uint64_t) E, reads, file, err)) ||
+        !(w.q_norm_b = small(b + "idx_q_norm_b", (uint64_t) E, reads, file, err)) ||
+        !(w.k_norm = small(b + "idx_k_norm", (uint64_t) g.idx_dim, reads, file, err)) ||
+        !(w.k_norm_b = small(b + "idx_k_norm_b", (uint64_t) g.idx_dim, reads, file, err)))
+        return false;
+    return true;
 }
 
 bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err) {
@@ -157,7 +323,8 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
            (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
            bf16(b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
-           bf16(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) && bf16(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
+           dense(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) &&
+           dense(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
            mx8(b + "shexp_up", sf, E, reads, file, w.sh_up, err) && mx8(b + "shexp_down", E, sf, reads, file, w.sh_down, err);
 }
 
@@ -195,7 +362,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)
     {
         const TensorRef* t = pack_.find("token_embd");
-        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd is not BF16 [n_vocab][n_embd]");
+        if (!t || t->type != kWeightBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd is not BF16 [n_vocab][n_embd]");
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
@@ -218,7 +385,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     for (size_t i = 0; i < g.blocks.size(); ++i) {
         BlockWeights& w = blocks_[i];
         w.b = g.blocks[i];
-        const std::string b = "blk." + std::to_string(w.b.layer) + ".";
+        const int prefix_layer = w.b.tensor_layer >= 0 ? w.b.tensor_layer : w.b.layer;
+        const std::string b = "blk." + std::to_string(prefix_layer) + ".";
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
         if (w.b.kind == Kind::Mlp) {
             if (!(w.ffn_norm = S("ffn_norm", (uint64_t) E)) || !ports(b, "ffn", reads, file, w.ffn, err) ||
@@ -231,9 +399,30 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             w.state = n_gdp++;
             GdpWeights& d = w.gdp;
             const int64_t in_rows = gs.conv_cols() + gs.out_cols();
-            if (!mx8(b + "gdp_in", in_rows, E, reads, file, d.in, err) || !mx8(b + "gdp_out", E, gs.out_cols(), reads, file, d.out, err) ||
-                !bf16(b + "gdp_ab", (int64_t) gs.heads * (1 + gs.n), E, reads, file, d.ab, err) ||
-                !(d.conv = S("gdp_conv", (uint64_t) gs.conv_cols() * gs.conv)) || !(d.a_log = S("gdp_a_log", (uint64_t) gs.heads)) ||
+            const int64_t conv_q = (int64_t) gs.heads * kGdpK, conv_k = (int64_t) gs.heads * gs.n * kGdpK;
+            const int64_t conv_v = (int64_t) gs.heads * gs.n * kGdpV;
+            bool ok;
+            if (pack_.gguf_layout) {
+                ok = mx8_fused(b + "gdp_in",
+                               {{b + "gdp_q.weight", conv_q}, {b + "gdp_k.weight", conv_k},
+                                {b + "gdp_v.weight", conv_v}, {b + "gdp_gate.weight", gs.out_cols()}},
+                               in_rows, E, reads, file, d.in, err) &&
+                     mx8(b + "gdp_out", E, gs.out_cols(), reads, file, d.out, err) &&
+                     bf16_fused(b + "gdp_ab",
+                                {{b + "gdp_decay.weight", gs.heads}, {b + "gdp_beta.weight", (int64_t) gs.heads * gs.n}},
+                                (int64_t) gs.heads * (1 + gs.n), E, reads, file, d.ab, err) &&
+                     (d.conv = f32_fused(b + "gdp_conv",
+                                         {{b + "gdp_q_conv.weight", (uint64_t) conv_q * gs.conv * 4},
+                                          {b + "gdp_k_conv.weight", (uint64_t) conv_k * gs.conv * 4},
+                                          {b + "gdp_v_conv.weight", (uint64_t) conv_v * gs.conv * 4}},
+                                         (uint64_t) gs.conv_cols() * gs.conv, reads, file, err)) != nullptr;
+            } else {
+                ok = mx8(b + "gdp_in", in_rows, E, reads, file, d.in, err) &&
+                     mx8(b + "gdp_out", E, gs.out_cols(), reads, file, d.out, err) &&
+                     bf16(b + "gdp_ab", (int64_t) gs.heads * (1 + gs.n), E, reads, file, d.ab, err) &&
+                     (d.conv = S("gdp_conv", (uint64_t) gs.conv_cols() * gs.conv)) != nullptr;
+            }
+            if (!ok || !(d.a_log = S("gdp_a_log", (uint64_t) gs.heads)) ||
                 !(d.dt_bias = S("gdp_dt_bias", (uint64_t) gs.heads)) || !(d.norm = S("gdp_norm", (uint64_t) gs.out_cols())))
                 return fail(err);
         } else {

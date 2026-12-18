@@ -37,6 +37,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n));
     w.go = f((int64_t) R * g.gdp.out_cols()), w.gn = f((int64_t) R * g.gdp.out_cols());
     w.xln = f(R * E), w.iq = f((int64_t) R * g.idx_heads * g.idx_dim), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
+    w.kw_wk = f((int64_t) R * g.idx_dim);
     w.qf = f((int64_t) R * g.idx_heads * g.idx_dim), w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = f((int64_t) R * g.n_head * g.head_dim);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
