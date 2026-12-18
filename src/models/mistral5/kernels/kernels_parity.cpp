@@ -717,7 +717,8 @@ void test_batch_segs() {
             ok = ok && host(ca[i].idx, (size_t) P * kIdxRowBytes) == host(cb[i].idx, (size_t) P * kIdxRowBytes);
         }
         const char* tag = fmt == KvFmt::Nvfp4 ? "nvfp4" : fmt == KvFmt::Fp8 ? "fp8" : "int8";
-        expect(ok, std::string("sdsa segments (") + tag + "): caches and attention bitwise each conversation alone");
+        const std::string what = std::string("sdsa segments (") + tag + "): caches and attention bitwise each conversation alone";
+        expect(ok, what.c_str());
     }
     std::printf("batch segments: checked\n");
 }
