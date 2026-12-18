@@ -22,20 +22,29 @@ namespace {
 // 32.  QK^T on fp16 tensor cores with fp32 accumulation; P V on fp16 tensor cores accumulating each 32-cell tile in
 // fp16, added to the fp32 output.  Online softmax in fp32.
 constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
-constexpr int LDH = HD + 8;    // padded fp16 row (halves)
 
-struct PromptSmem16 {
+template <int HD>
+struct PromptSmem16T {
+    static constexpr int LDH = HD + 8;    // padded fp16 row (halves)
     __half q[PROWS][LDH];
     __half k[PBN][LDH];
     __half v[PBN][LDH];
 };
+using PromptSmem16 = PromptSmem16T<256>;
+// SOFTMAX scale in log2: 1/sqrt(HD) * log2(e)
+template <int HD>
+struct PromptScaleLog2 {
+    static constexpr float value = HD == 256 ? kScaleLog2 : 0.08838834764831845f * 1.4426950408889634f;
+};
 
+template <int HD>
 __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
-                                                              int64_t cs) {
+                                                              int64_t cs, int64_t window) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    PromptSmem16& sm = *reinterpret_cast<PromptSmem16*>(smem_raw);
+    constexpr float kScale = PromptScaleLog2<HD>::value;
+    PromptSmem16T<HD>& sm = *reinterpret_cast<PromptSmem16T<HD>*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int G = n_head / n_kv, PB = PROWS / G;   // query heads per KV head, positions per tile
     const int kvh = blockIdx.y;
@@ -101,8 +110,8 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             for (int i = 0; i < 4; ++i) {
                 const int64_t cell = c0 + n * 8 + tq * 2 + (i & 1);
                 const int64_t pos = i < 2 ? pos_a : pos_b;
-                const bool vis = cell <= pos0 + pos && cell < cells;
-                s[n][i] = vis ? s[n][i] * kScaleLog2 : kNeg;
+                const bool vis = cell <= pos0 + pos && cell < cells && (window <= 0 || cell > pos0 + pos - window);
+                s[n][i] = vis ? s[n][i] * kScale : kNeg;
                 if (i < 2) mx_a = fmaxf(mx_a, s[n][i]);
                 else mx_b = fmaxf(mx_b, s[n][i]);
             }

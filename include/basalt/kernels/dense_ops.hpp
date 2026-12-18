@@ -12,8 +12,8 @@
 
 namespace basalt::kernels {
 
-/// out[r][c] = x[r][c] * rsqrt(mean_c x[r]^2 + eps) * w[c]  (w holds an offset norm's 1 + w already); out rows
-/// `ld_out` floats apart (0: cols).
+/// out[r][c] = x[r][c] * rsqrt(mean_c x[r]^2 + eps) * w[c]  (w holds an offset norm's 1 + w already; w null: a
+/// weightless norm); out rows `ld_out` floats apart (0: cols).
 void rms_norm_rows(const float* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream,
                    int64_t ld_out = 0);
 /// x[i] += y[i] * scale  (n values).
@@ -71,16 +71,17 @@ struct RopeSpec {
 /// [T][n_head][hd], queries only), k and v [T][n_kv][hd]. Each q and k head is RMS-normed (q_norm / k_norm, with any
 /// offset folded) and rotated at its row's position (pos [T][3]); q goes to q_out [T][n_head][hd], k and v to the fp16
 /// cache at cells (cell0 + t) % cap (cap 0: cell0 + t; cache [cell][n_kv][hd]; cell0_dev: cell0 read from the device).
-/// hd 128 or 256. `q8`: K and V go to that int8 cache instead (gqa_attn.hpp); `far`: cells from far.at on go there.
+/// hd 128 or 256; a rope of rot 0 leaves q and k unrotated (a NoPE layer). `q8`: K and V go to that int8 cache instead (gqa_attn.hpp); `far`: cells from far.at on go there.
 void attn_qk_prepare(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                      float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv,
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd = 256,
                      bool gated = true, int64_t cap = 0, const int32_t* cell0_dev = nullptr, KvInt8 q8 = {}, KvFar far_kv = {});
-/// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256) reading segment bounds, positions and
-/// cache addresses from device memory (`meta`, `kv[k * kv_stride]`); bitwise one call per segment.
+/// attn_qk_prepare for a batch window's segments in one launch reading segment bounds, positions and cache addresses from
+/// device memory (`meta`, `kv[k * kv_stride]`); bitwise one call per segment. `hd` 128 or 256.
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
-                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream);
+                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream,
+                              int hd = 256, bool gated = true);
 /// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256): rows row0[k] .. row0[k + 1] are segment k's,
 /// written to its caches (kc/vc or q8, far) from cell *cell0[k] on; the same bits as one call a segment.
 struct PrepSegs {
@@ -96,10 +97,12 @@ struct PrepSegs {
 void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
                           const PrepSegs& segs, void* stream, int hd = 256, bool gated = true, int64_t cap = 0);
-/// The prompt chunk's form: BF16 q_full (gated, hd 256), k and v; BF16 q_out; the cache at cells cell0 + t.
+/// The prompt chunk's form: BF16 q_full (gated: query | gate per head; hd 128 or 256), k and v; BF16 q_out; the cache at
+/// cells cell0 + t. A rope of rot 0 leaves q and k unrotated (a NoPE layer).
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
-                          int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv = {});
+                          int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv = {},
+                          int hd = 256, bool gated = true);
 /// out[t][h][d] = attn[t][h][d] * sigmoid(q_full[t][h][hd + d])  (hd = 256).
 void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream);
 /// attn_gate's rows rounded to E4M3 for the out projection: codes [T][n_head * 256], scales[T] = amax / 448 per token
@@ -108,6 +111,18 @@ void attn_gate_e4m3(const float* attn, const float* q_full, int64_t T, int n_hea
 void attn_gate_e4m3(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream);
 void attn_gate_e4m3(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales,
                     void* stream);
+/// The attention gate on its own projection: out[i] = attn[i] * sigmoid(gate[i]) (n values, float).
+void attn_gate_sep(const float* attn, const float* gate, float* out, int64_t n, void* stream);
+/// attn_gate_sep's rows rounded to BF16 (out [rows][cols], gate BF16 rows [rows][cols]) and each row's largest |value| as
+/// stored (rowmax[rows], for prefill::fp4_dense::quantize_amax).
+void attn_gate_sep_bf16(const float* attn, const uint16_t* gate, int64_t rows, int64_t cols, uint16_t* out, float* rowmax,
+                        void* stream);
+/// y[i] = cap * tanh(y[i] * mult / cap) (cap 0: y[i] * mult): the head's output scale and softcap.
+void logit_softcap_scale(float* y, int64_t n, float mult, float cap, void* stream);
+/// The rows of an NVFP4_PLANES embedding (`codes` [total_rows][H / 2], `scales` tiled as nvfp4_planes.hpp) for token ids
+/// `tok` (T rows) into fp32 `out` [T][H]: code * UE4M3 group scale * tensor_scale (the weight source's `<name>.scale`).
+void embed_nvfp4_rows(const uint8_t* codes, const uint8_t* scales, float tensor_scale, const int32_t* tok, int64_t T,
+                      int64_t H, float* out, void* stream);
 /// attn_gate's rows rounded to BF16 (out [T][n_head * 256]) and each token's largest |value| as stored (rowmax[T], for
 /// prefill::fp4_dense::quantize_amax).
 void attn_gate_bf16(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,

@@ -1,6 +1,7 @@
 // src/kernels/cuda/dense_ops.cu - see include/basalt/kernels/dense_ops.hpp.
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -225,6 +226,66 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
         attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr, nullptr,
         reinterpret_cast<__nv_bfloat16*>(out), rowmax);
     check("attn_gate_bf16");
+}
+
+// ---- the attention gate on its own projection ------------------------------------------------
+void attn_gate_sep(const float* attn, const float* gate, float* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    attn_gate_sep_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, gate, out, n);
+    check("attn_gate_sep");
+}
+void attn_gate_sep_bf16(const float* attn, const uint16_t* gate, int64_t rows, int64_t cols, uint16_t* out, float* rowmax,
+                        void* stream) {
+    if (rows <= 0) return;
+    attn_gate_sep_bf16_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(
+        attn, reinterpret_cast<const __nv_bfloat16*>(gate), cols, reinterpret_cast<__nv_bfloat16*>(out), rowmax);
+    check("attn_gate_sep_bf16");
+}
+
+// ---- logits: the output multiplier then the tanh softcap --------------------------------------
+__global__ void logit_softcap_scale_kernel(float* __restrict__ y, int64_t n, float mult, float cap) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = y[i] * mult;
+    y[i] = cap > 0.0f ? cap * tanhf(v / cap) : v;
+}
+void logit_softcap_scale(float* y, int64_t n, float mult, float cap, void* stream) {
+    if (n <= 0) return;
+    logit_softcap_scale_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(y, n, mult, cap);
+    check("logit_softcap_scale");
+}
+
+// ---- NVFP4 token embedding rows ----------------------------------------------------------------
+// `codes` [total_rows][H / 2] and `scales` in the tiled layout of nvfp4_planes.hpp; a row of token `tok[t]` as fp32:
+// E2M1 code times its UE4M3 group scale (per 16 values) times the tensor scale.
+__global__ void nvfp4_embed_rows_kernel(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+                                        float tensor_scale, const int32_t* __restrict__ tok, int64_t T, int64_t H,
+                                        float* __restrict__ out) {
+    const int64_t t = blockIdx.x;
+    if (t >= T) return;
+    const int64_t row = tok[t], groups = H / 16;
+    const uint8_t* cr = codes + row * (H / 2);
+    float* o = out + t * H;
+    for (int64_t g = threadIdx.x; g < groups; g += blockDim.x) {
+        const float s = kv4_e4m3_value(scales[nvfp4p::scale_index(row, g, H)]) * tensor_scale;
+        const uint8_t* c8 = cr + g * 8;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const uint32_t b = c8[e];
+            o[g * 16 + 2 * e] = kv4_e2m1_value14(b & 15u) * 16384.0f * s;
+            o[g * 16 + 2 * e + 1] = kv4_e2m1_value14(b >> 4) * 16384.0f * s;
+        }
+    }
+}
+void embed_nvfp4_rows(const uint8_t* codes, const uint8_t* scales, float tensor_scale, const int32_t* tok, int64_t T,
+                      int64_t H, float* out, void* stream) {
+    if (T <= 0) return;
+    if (H % 64 != 0 || H <= 0) {
+        basalt::log::error("basalt", "embed_nvfp4_rows: width %lld", (long long) H);
+        std::exit(1);
+    }
+    nvfp4_embed_rows_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(codes, scales, tensor_scale, tok, T, H, out);
+    check("embed_nvfp4_rows");
 }
 
 // ---- q8_1 activations back to fp32 ------------------------------------------------------------------------------

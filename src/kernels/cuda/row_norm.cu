@@ -47,8 +47,8 @@ __device__ __forceinline__ void rms_scale_store(float4 (&v)[kMaxVec], int n, con
     for (int c = 0; c < kMaxVec; ++c) {
         const int i = threadIdx.x + c * kThreads;
         if (i < n4) {
-            // the weight row has no 16-byte alignment guarantee
-            const float4 wv = make_float4(w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]);
+            // the weight row has no 16-byte alignment guarantee; w null: a weightless norm
+            const float4 wv = w ? make_float4(w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]) : make_float4(1.f, 1.f, 1.f, 1.f);
             reinterpret_cast<float4*>(out)[i] =
                 make_float4(v[c].x * scale * wv.x, v[c].y * scale * wv.y, v[c].z * scale * wv.z, v[c].w * scale * wv.w);
         }

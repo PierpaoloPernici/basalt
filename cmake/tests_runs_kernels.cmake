@@ -192,6 +192,13 @@ add_executable(gqa_attn_parity
 target_link_libraries(gqa_attn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
 set_tests_properties(gqa_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+# the muse_glimmer kernels against a CPU reference at their geometry: head width 128, the sliding window, NoPE, the
+# attention gate on its own projection, the logit softcap and the NVFP4 embedding rows
+add_executable(muse_glimmer_parity tests/kernels/muse_glimmer_parity.cpp)
+target_link_libraries(muse_glimmer_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME muse_glimmer_parity COMMAND muse_glimmer_parity)
+set_tests_properties(muse_glimmer_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # a cache split in two places (K/V streaming): every attention kernel and the cache writes bitwise their one-buffer launches
 add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)
 target_link_libraries(gqa_far_parity PRIVATE kernels ${_gpu_runtime_target})

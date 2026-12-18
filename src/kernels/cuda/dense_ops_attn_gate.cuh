@@ -99,5 +99,41 @@ __global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restric
     }
 }
 
+// The attention gate on its own projection: gate [T][n_head * hd] (the product attn_gate), not the second half of q_full.
+__global__ void attn_gate_sep_kernel(const float* __restrict__ attn, const float* __restrict__ gate, float* __restrict__ out,
+                                     int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = attn[i] / (1.0f + expf(-gate[i]));
+}
+
+// attn_gate_sep's rows rounded to BF16 (out16 [T][cols]) with each row's largest |value| as stored (rowmax[T]); `gate`
+// holds BF16 rows (an NVFP4 product's bf16 output). One block a row.
+__global__ void __launch_bounds__(256) attn_gate_sep_bf16_kernel(const float* __restrict__ attn,
+                                                                 const __nv_bfloat16* __restrict__ gate, int64_t cols,
+                                                                 __nv_bfloat16* __restrict__ out16, float* __restrict__ rowmax) {
+    __shared__ float red[8];
+    const int64_t t = blockIdx.x;
+    const float* a = attn + t * cols;
+    const __nv_bfloat16* g = gate + t * cols;
+    __nv_bfloat16* o = out16 + t * cols;
+    float m = 0.0f;
+    for (int64_t i = threadIdx.x; i < cols; i += 256) {
+        const __nv_bfloat16 b = __float2bfloat16_rn(a[i] / (1.0f + expf(-__bfloat162float(g[i]))));
+        o[i] = b;
+        m = fmaxf(m, fabsf(__bfloat162float(b)));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
+    __syncthreads();
+    if (threadIdx.x == 0 && rowmax) {
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) amax = fmaxf(amax, red[i]);
+        rowmax[t] = amax;
+    }
+}
+
 }  // namespace
 }  // namespace basalt::kernels

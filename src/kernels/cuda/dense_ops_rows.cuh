@@ -23,7 +23,7 @@ __global__ void rms_norm_rows_kernel(const float* __restrict__ x, const float* _
     float ss = 0.0f;
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) ss = fmaf(xr[c], xr[c], ss);
     const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
-    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = xr[c] * inv * w[c];
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = w ? xr[c] * inv * w[c] : xr[c] * inv;
 }
 
 // (the elementwise kernels below go through launch_pdl: they read earlier kernels' outputs after pdl_wait, so those
@@ -46,7 +46,8 @@ __global__ void rms_norm_rows_bf16_kernel(const __nv_bfloat16* __restrict__ x, c
         ss = fmaf(v, v, ss);
     }
     const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
-    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = __bfloat162float(xr[c]) * inv * w[c];
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+        yr[c] = w ? __bfloat162float(xr[c]) * inv * w[c] : __bfloat162float(xr[c]) * inv;
 }
 __global__ void add_scaled_bf16_kernel(__nv_bfloat16* x, const float* y, const float* __restrict__ scale, int64_t n) {
     pdl_launch_dependents();
