@@ -189,6 +189,9 @@ private:
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     /// y [rows][m.rows] = x [rows][m.K] . m^T, m BF16 or Q8_0/MXFP8.
     void dense(Work& w, const Dense& m, const float* x, int rows, float* y);
+    /// One block over `rows` rows; `segs` (device): a batch window's segments, whose sessions' states the stateful layers
+    /// read and write.
+    void block(Work& w, const BlockWeights& b, int rows, int64_t keys, bool window, const BatchSegs* segs = nullptr);
     /// `segs` (device): a batch window's segments, whose sessions' states the stateful layers read and write; its head
     /// rows go to `logits`.
     void body(Work& w, int rows, int head, int64_t keys, bool window, const BatchSegs* segs = nullptr, float* logits = nullptr);
