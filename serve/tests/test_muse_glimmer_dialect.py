@@ -71,6 +71,22 @@ class Template(unittest.TestCase):
 
 
 class Controls(unittest.TestCase):
+    def test_block_reply_controls_and_forced_opening(self):
+        d = MuseGlimmer()
+        self.assertTrue(d.thinks_in_blocks)
+        self.assertEqual((d.reasoning_close, d.answer_lead, d.call_newlines), (EOM, START + "assistant", 0))
+        tools = [{"name": "get_weather", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}}, "required": ["city"]}}]
+        p = d.parser(True, tools)
+        self.assertEqual(p.state, "between")
+        opening = d.forced_opening("get_weather")
+        self.assertTrue(opening.startswith(START + "assistant to=get_weather" + MESSAGE + "<atem:function_calls>"))
+        events = p.feed(opening + '<atem:parameter name="city">Paris</atem:parameter>\n'
+                        '</atem:invoke>\n</atem:function_calls>' + EOT)
+        self.assertEqual(merged([e for e in events if e.kind in ("reasoning", "content", "tool_call")])[-1],
+                         ("call", "get_weather", {"city": "Paris"}))
+        self.assertEqual(d.forced_opening(None), START + "assistant to=")
+
     def test_registry_and_vision_placeholders(self):
         d = dialect_for("muse_glimmer")
         self.assertIsInstance(d, MuseGlimmer)
@@ -100,6 +116,15 @@ class Parse(unittest.TestCase):
             self.assertEqual(merged(events)[-1], want, chunk)
             args = "".join(e.text for e in events if e.kind == "tool_args")
             self.assertEqual(args, '{"city":"Paris","n":3,"opts":{"a":1}}', chunk)
+
+    def test_tool_call_flushed_without_the_turn_end(self):
+        tools = [{"name": "get_weather", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}}, "required": ["city"]}}]
+        reply = (" to=get_weather" + MESSAGE + "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+                 "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+                 "</atem:invoke>\n</atem:function_calls>")
+        events = parse(reply, tools=tools)
+        self.assertEqual(merged(events)[-1], ("call", "get_weather", {"city": "Paris"}))
 
     def test_plain_text_and_cut_off(self):
         self.assertEqual(merged(parse("plain words")), [("content", "plain words")])

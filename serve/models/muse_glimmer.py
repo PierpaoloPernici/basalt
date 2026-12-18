@@ -66,7 +66,7 @@ class MuseGlimmerParser:
     parameters are read with the tool's schema; text is held back while it may still be the start of a marker."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
-        self.state = "reasoning" if thinking else "content"
+        self.state = "between"          # between blocks until the recipient header names one
         self.sub = "header"             # header | text | call
         self.buf = ""
         self.thinking = thinking
@@ -126,7 +126,7 @@ class MuseGlimmerParser:
             if self.state == "call":
                 self._end_call(out)
             if tag in (EOM, START):
-                self.sub, self.state = "header", "content"
+                self.sub, self.state = "header", "between"
                 return True
             self.ended, self.sub, self.state = True, "done", "content"
             return True
@@ -186,7 +186,7 @@ class MuseGlimmerParser:
 
     def finish(self) -> list[Event]:
         out: list[Event] = []
-        if self.sub == "call" and self.body:
+        if self.state == "call" and self.body:
             self._end_call(out)
         elif self.buf and not self.ended:
             if self.state == "call":
@@ -194,6 +194,8 @@ class MuseGlimmerParser:
                 self._end_call(out)
             elif self.state in ("reasoning", "content"):
                 out.append(Event(self.state, self.buf))
+            elif self.state == "between":
+                out.append(Event("content", self.buf))
         self.buf = ""
         return out
 
@@ -201,9 +203,10 @@ class MuseGlimmerParser:
 class MuseGlimmer(Dialect):
     name = "muse_glimmer"
     stop_texts = (EOT, EOS)
-    reasoning_close = EOM + START + "assistant"
-    answer_lead = ""
+    reasoning_close = EOM
+    answer_lead = START + "assistant"
     call_newlines = 0
+    thinks_in_blocks = True
     image_pad = PATCH
     image_start = ""
     video_pad = VIDEO
@@ -249,4 +252,7 @@ class MuseGlimmer(Dialect):
         return "".join(out)
 
     def forced_opening(self, name):
-        return f" to={name or 'tool'}{MESSAGE}<atem:function_calls>\n<atem:invoke name=\"{name or ''}\">\n"
+        head = START + "assistant"
+        if name is None:
+            return head + " to="
+        return head + f" to={name}{MESSAGE}<atem:function_calls>\n<atem:invoke name=\"{name}\">\n"

@@ -6,6 +6,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cstdio>
@@ -46,6 +47,9 @@ int main(int argc, char** argv) {
     const model::TokenNames n = ad.token_names();
     check(n.turn == "<|start|>" && n.image_pad == "<|patch|>" && n.video_pad == "<|video|>",
           "the Atem turn and media placeholders");
+    const program::grammar::ToolForm tf = ad.tool_form();
+    check(tf.trigger == "<atem:function_calls>" && tf.text_end == "</atem:parameter>",
+          "the Atem tool-call form names its trigger and raw-value close");
     // The pack's metadata, geometry and per-layer window / NoPE flags when a pack is given (argument or
     // BASALT_MUSE_GLIMMER_PACK); the meta JSON is all this reads, no GPU.
     const char* env = std::getenv("BASALT_MUSE_GLIMMER_PACK");

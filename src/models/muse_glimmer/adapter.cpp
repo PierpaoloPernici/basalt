@@ -38,6 +38,7 @@ public:
         f.param_open = "<atem:parameter name=\"";
         f.param_mid_text = f.param_mid_value = "\">";
         f.param_close = "</atem:parameter>\n";
+        f.text_end = "</atem:parameter>";
         f.trigger = "<atem:function_calls>";
         return f;
     }
