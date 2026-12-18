@@ -40,11 +40,11 @@ int64_t prompt_proj_width(const Geometry& g) {
 }
 
 struct PromptPlan {
-    uint64_t total = 0;
+    uint64_t total = 0;      // the bytes alloc_all takes
+    uint64_t budget = 0;     // the room budget: a full FP32 expert product even when the tile writes MXFP8 directly
     // All pointers below are populated when `base != nullptr` (otherwise only `total` is computed).
     void *xq = nullptr, *sort_scr = nullptr, *xq_lat = nullptr, *xq_h = nullptr, *blas_ws = nullptr;
     int32_t *iota = nullptr, *bounds1 = nullptr, *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;
-    float* h = nullptr;
     const void **up_ptrs = nullptr, **dn_ptrs = nullptr;
     uint16_t* xb = nullptr;
 };
@@ -110,7 +110,7 @@ PromptPlan plan_prompt(const Geometry& g, int rows, int64_t context, uint8_t* ba
     p.exp = (int32_t*) take(pa, (size_t) Ps * 4);
     p.xq_lat = take(pa, prefill::mxfp8::act_bytes(sub, LT));
     p.xq_h = take(pa, prefill::mxfp8::act_bytes(Ps, F));
-    p.h = take_f(pa, Ps * F);
+    const uint64_t pa_h = align256(pa + (uint64_t) Ps * F * 4);   // budget the product the tile no longer writes
     peak = std::max(peak, pa);
 
     // Phase B & C share w.proj right after w.xa, then branch into GDP vs SDSA
@@ -150,6 +150,7 @@ PromptPlan plan_prompt(const Geometry& g, int rows, int64_t context, uint8_t* ba
 
     (void) arena0;
     p.total = peak;
+    p.budget = std::max(peak, pa_h);
     return p;
 }
 
@@ -200,12 +201,12 @@ bool PromptPath::init(std::string& err) {
 // The bytes of the buffers alloc_all takes (the staging apart).
 uint64_t PromptPath::min_reserve_bytes(const Geometry& g, int64_t context) {
     Work w;
-    return plan_prompt(g, kMinChunk, context, nullptr, w).total + 16 * kMiB + kMargin;
+    return plan_prompt(g, kMinChunk, context, nullptr, w).budget + 16 * kMiB + kMargin;
 }
 
 uint64_t PromptPath::work_bytes(int rows) const {
     Work w;
-    return plan_prompt(m_.geo(), rows, m_.context(), nullptr, w).total + 16 * kMiB;
+    return plan_prompt(m_.geo(), rows, m_.context(), nullptr, w).budget + 16 * kMiB;
 }
 
 bool PromptPath::alloc_all(std::string& err) {
@@ -232,7 +233,6 @@ bool PromptPath::alloc_all(std::string& err) {
     xq_lat_ = p.xq_lat;
     xq_h_ = p.xq_h;
     blk_ = p.blk;
-    h_ = p.h;
     up_ptrs_ = p.up_ptrs;
     dn_ptrs_ = p.dn_ptrs;
     xb_ = p.xb;
