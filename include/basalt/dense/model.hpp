@@ -48,6 +48,9 @@ struct Linear {
     int64_t rows = 0, cols = 0;
     const float* scale = nullptr;
     const float* row_scales = nullptr;
+    /// NVFP4_PLANES: the scale plane when `rows` are the first rows of a larger (padded) table (null: after the codes of
+    /// `rows` rows).
+    const uint8_t* scales = nullptr;
 };
 
 struct Layer {

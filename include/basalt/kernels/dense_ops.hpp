@@ -120,9 +120,10 @@ void attn_gate_sep_bf16(const float* attn, const uint16_t* gate, int64_t rows, i
 /// y[i] = cap * tanh(y[i] * mult / cap) (cap 0: y[i] * mult): the head's output scale and softcap.
 void logit_softcap_scale(float* y, int64_t n, float mult, float cap, void* stream);
 /// The rows of an NVFP4_PLANES embedding (`codes` [total_rows][H / 2], `scales` tiled as nvfp4_planes.hpp) for token ids
-/// `tok` (T rows) into fp32 `out` [T][H]: code * UE4M3 group scale * tensor_scale (the weight source's `<name>.scale`).
-void embed_nvfp4_rows(const uint8_t* codes, const uint8_t* scales, float tensor_scale, const int32_t* tok, int64_t T,
-                      int64_t H, float* out, void* stream);
+/// `tok` (T rows) into fp32 `out` [T][H]: code * UE4M3 group scale * tensor_scale (the weight source's `<name>.scale`,
+/// device [1]).
+void embed_nvfp4_rows(const uint8_t* codes, const uint8_t* scales, const float* tensor_scale, const int32_t* tok,
+                      int64_t T, int64_t H, float* out, void* stream);
 /// attn_gate's rows rounded to BF16 (out [T][n_head * 256]) and each token's largest |value| as stored (rowmax[T], for
 /// prefill::fp4_dense::quantize_amax).
 void attn_gate_bf16(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,

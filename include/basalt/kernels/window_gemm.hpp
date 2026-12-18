@@ -54,8 +54,8 @@ struct Matrix {
     const float* scale = nullptr;
     float* y = nullptr;
     int64_t ld_y = 0;
-    const uint8_t* scales = nullptr;   // NVFP4, Q8: the scale plane when `rows` are the first rows of a larger matrix (null: after
-                                       // the codes of these rows)
+    const uint8_t* scales = nullptr;   // NVFP4, Q8: the scale plane when `rows` are the first rows of a larger matrix or a
+                                       // padded table (null: after the codes of these rows)
     uint16_t* y16 = nullptr;           // AddBf16: the BF16 rows added into (y unused)
     const float* row_scales = nullptr; // F8: row r's scale row_scales[r] in place of `scale`
 };

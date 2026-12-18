@@ -62,7 +62,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     }
     auto run_body = [&](bool captured) {
     kernels::PdlScope pdl(true, true);   // after the uploads: each product stages its weights during the kernel before
-    embed_rows(m, b.tok, R, s);
+    embed_rows(m, b.tok, R, s, false);   // the drafter's rows are the raw embeddings (no Geometry::embed_norm)
     const kernels::RopeSpec rope = block_rope(bd);
     // the dynamic convolution runs along each block's own rows into b.bh
     kernels::WindowSegs wsegs;
@@ -252,7 +252,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
     kernels::PdlScope pdl(true, true);   // as a decode window's (its first launch follows the uploads)
-    kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, n, H, b.tmp, s);
+    embed_f32(m, tok, n, b.tmp, s);
     mtp_input(m, b.tmp, hid, b.cat, n, s);
     prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, n, s), b.tmp, n, s);
     kernels::to_bf16(b.tmp, b.x, (int64_t) n * H, s);
@@ -343,7 +343,7 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
     const int total_tiles = stage_mtp_attn(m, segs.data(), S, ntl, s);
     {   // the rows through the drafter as mtp_body takes one, each row's attention over its own session's cache
         kernels::PdlScope pdl(true, true);
-        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, S, H, b.tmp, s);
+        embed_f32(m, b.tok, S, b.tmp, s);
         mtp_input(m, b.tmp, b.y, b.cat, S, s);
         prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, S, s), b.tmp, S, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) S * H, s);
@@ -414,7 +414,7 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
     const int total_tiles = stage_mtp_attn(m, segs.data(), (int) segs.size(), ntl, s);
     {   // as mtp_body without an output: the drafter's cells of every row, each segment in its own session's cache
         kernels::PdlScope pdl(true, true);
-        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, rows, H, b.tmp, s);
+        embed_f32(m, b.tok, rows, b.tmp, s);
         mtp_input(m, b.tmp, b.y, b.cat, rows, s);
         prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, rows, s), b.tmp, rows, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) rows * H, s);

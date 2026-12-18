@@ -362,7 +362,8 @@ int main() {
     }
     {
         // NVFP4 embedding rows: the planes layout of nvfp4_planes.hpp (rows 128-aligned, scales tiled)
-        const int64_t rows = 256, H = 256, T = 3, tensor_scale = 0.25f;
+        const int64_t rows = 256, H = 256, T = 3;
+        const float tensor_scale = 0.25f;
         std::vector<uint8_t> raw((size_t) (rows * H / 64 * 36));
         for (size_t i = 0; i < rows * H / 2; ++i) raw[i] = (uint8_t) rng();
         for (size_t i = rows * H / 2; i < raw.size(); ++i) raw[i] = (uint8_t) (0x20 + (rng() % 0x30));   // finite positive E4M3
@@ -370,8 +371,10 @@ int main() {
         uint8_t* draw = dev<uint8_t>(raw.size());
         int32_t* dtok = dev<int32_t>(tok.size());
         float* dout = dev<float>((size_t) T * H);
+        float* dscale = dev<float>(1);
         up(draw, raw); up(dtok, tok);
-        embed_nvfp4_rows(draw, draw + rows * H / 2, tensor_scale, dtok, T, H, dout, nullptr);
+        ck(cudaMemcpy(dscale, &tensor_scale, sizeof tensor_scale, cudaMemcpyHostToDevice), "up");
+        embed_nvfp4_rows(draw, draw + rows * H / 2, dscale, dtok, T, H, dout, nullptr);
         ck(cudaDeviceSynchronize(), "sync");
         std::vector<float> out((size_t) T * H);
         down(dout, out);
@@ -394,7 +397,7 @@ int main() {
         const bool ok = e.abs < 1e-7;
         std::printf("muse_glimmer embed_nvfp4_rows: abs %.3g rel %.3g -> %s\n", e.abs, e.rel, ok ? "ok" : "FAILED");
         if (!ok) ++fails;
-        cudaFree(draw); cudaFree(dtok); cudaFree(dout);
+        cudaFree(draw); cudaFree(dtok); cudaFree(dout); cudaFree(dscale);
     }
     std::printf("muse_glimmer parity: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;

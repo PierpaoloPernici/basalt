@@ -100,6 +100,8 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
         bool need_xn = !on_wg(w.head.type);
         for (int k = 0; k < S && !need_xn; ++k) need_xn = segs[k].st->hid != nullptr;
         prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
+        if (g.output_mult != 1.0f || g.logit_softcap > 0.0f)
+            kernels::logit_softcap_scale(b.hl, (int64_t) rows * g.n_vocab, g.output_mult, g.logit_softcap, s);
     }
 }
 

@@ -15,15 +15,22 @@ void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float*
     cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     if (tokens == nullptr && rows == nullptr) return;   // the residual is placed by the caller
     // the chunk's input rows in FP32 (tmp), then the BF16 residual (the BF16 embedding rows exactly)
+    const bool embed_norm = rows == nullptr && g.embed_norm;
     if (rows != nullptr) {
         cudaMemcpyAsync(b.tmp, rows, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s);
     } else {
         cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
-        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, T, H, b.tmp, s);
+        embed_f32(m, b.tok, T, b.tmp, s);
     }
-    kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
-    // the drafter's history needs the chunk's inputs: its next-token embeddings are the chunk's own rows 1..T-1
+    // the drafter's history needs the chunk's raw inputs (before Geometry::embed_norm): its next-token embeddings are the
+    // chunk's own rows 1..T-1
     if (st.mtp_kc != nullptr) cudaMemcpyAsync(b.cat, b.tmp, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    const float* src = b.tmp;
+    if (embed_norm) {
+        kernels::rms_norm_rows(b.tmp, nullptr, b.xn, T, H, g.eps, s);
+        src = b.xn;
+    }
+    kernels::to_bf16(src, residual(b), (int64_t) T * H, s);
 }
 
 void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last) {

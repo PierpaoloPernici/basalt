@@ -55,6 +55,8 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
     if (m.lb > 0) return;   // the second card of a split has no head
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
     prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s), st.logits, T, s);
+    if (g.output_mult != 1.0f || g.logit_softcap > 0.0f)
+        kernels::logit_softcap_scale(st.logits, (int64_t) T * g.n_vocab, g.output_mult, g.logit_softcap, s);
     if (st.hid) cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the drafter's
 }
 

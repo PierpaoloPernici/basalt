@@ -81,7 +81,9 @@ bool decode_drafter(Model& m, std::string& err) {
     for (BlockDrafter::Layer& D : bd.layers) {
         for (Linear* l : {&D.gate, &D.up, &D.down, &D.q, &D.o}) ok = ok && to_fp4(*l);
         for (Linear* l : {&D.conv_a, &D.conv_f}) ok = ok && in_place(*l);
-        if (kernels::nvfp4p::fits(D.k.rows, D.k.cols) && kernels::nvfp4p::fits(D.v.rows, D.v.cols)) {
+        if (D.k.type == kTypeNvfp4Planes && D.v.type == kTypeNvfp4Planes) {
+            // already NVFP4 planes (an NVFP4 assistant's drafter): q, k and v are one call as they are
+        } else if (kernels::nvfp4p::fits(D.k.rows, D.k.cols) && kernels::nvfp4p::fits(D.v.rows, D.v.cols)) {
             // k and v as NVFP4 copies (prompt chunks read their blocks), so q, k and v stay one call
             for (Linear* l : {&D.k, &D.v}) {
                 void* p = nullptr;
@@ -206,7 +208,7 @@ bool decode_planes(Model& m, std::string& err) {
         l.type = kTypeQ8P;
     };
     auto layer = [&](Layer& L) {
-        for (Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) conv(*l);
+        for (Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.attn_gate, &L.gate, &L.up, &L.down}) conv(*l);
     };
     for (Layer& L : m.wd.layers) layer(L);
     if (m.o.drafter == Drafter::Mtp) {
@@ -257,7 +259,7 @@ bool decode_planes(Model& m, std::string& err) {
         need_t = std::max(need_t, t);
     };
     auto needs = [&](const Layer& L) {
-        for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) need({l});
+        for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.attn_gate, &L.gate, &L.up, &L.down}) need({l});
         need({&L.qkv, &L.z});
         need({&L.q, &L.k, &L.v});
         need({&L.gate, &L.up});

@@ -259,15 +259,16 @@ void logit_softcap_scale(float* y, int64_t n, float mult, float cap, void* strea
 // `codes` [total_rows][H / 2] and `scales` in the tiled layout of nvfp4_planes.hpp; a row of token `tok[t]` as fp32:
 // E2M1 code times its UE4M3 group scale (per 16 values) times the tensor scale.
 __global__ void nvfp4_embed_rows_kernel(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
-                                        float tensor_scale, const int32_t* __restrict__ tok, int64_t T, int64_t H,
-                                        float* __restrict__ out) {
+                                        const float* __restrict__ tensor_scale, const int32_t* __restrict__ tok, int64_t T,
+                                        int64_t H, float* __restrict__ out) {
     const int64_t t = blockIdx.x;
     if (t >= T) return;
     const int64_t row = tok[t], groups = H / 16;
     const uint8_t* cr = codes + row * (H / 2);
     float* o = out + t * H;
+    const float ts = *tensor_scale;
     for (int64_t g = threadIdx.x; g < groups; g += blockDim.x) {
-        const float s = kv4_e4m3_value(scales[nvfp4p::scale_index(row, g, H)]) * tensor_scale;
+        const float s = kv4_e4m3_value(scales[nvfp4p::scale_index(row, g, H)]) * ts;
         const uint8_t* c8 = cr + g * 8;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
@@ -277,8 +278,8 @@ __global__ void nvfp4_embed_rows_kernel(const uint8_t* __restrict__ codes, const
         }
     }
 }
-void embed_nvfp4_rows(const uint8_t* codes, const uint8_t* scales, float tensor_scale, const int32_t* tok, int64_t T,
-                      int64_t H, float* out, void* stream) {
+void embed_nvfp4_rows(const uint8_t* codes, const uint8_t* scales, const float* tensor_scale, const int32_t* tok,
+                      int64_t T, int64_t H, float* out, void* stream) {
     if (T <= 0) return;
     if (H % 64 != 0 || H <= 0) {
         basalt::log::error("basalt", "embed_nvfp4_rows: width %lld", (long long) H);
