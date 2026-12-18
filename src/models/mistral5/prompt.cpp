@@ -127,6 +127,7 @@ PromptPlan plan_prompt(const Geometry& g, int rows, int64_t context, uint8_t* ba
     w.xln = take_f(pc, R * E);
     w.iq = take_f(pc, R * g.idx_heads * g.idx_dim);
     w.kw = take_f(pc, R * kw_rows);
+    w.kw_wk = take_f(pc, R * g.idx_dim);
     w.qf = take_f(pc, R * g.idx_heads * g.idx_dim);
     w.qw = take_f(pc, R * kIdxMaxHeads);
     w.att = take_f(pc, R * g.n_head * g.head_dim);
