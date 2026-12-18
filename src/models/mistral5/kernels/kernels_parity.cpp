@@ -1029,12 +1029,13 @@ void test_batch_segs() {
             float* sc = zeros<float>((size_t) n * keys);
             int32_t* sel = zeros<int32_t>((size_t) n * topk);
             float* att = zeros<float>((size_t) n * heads * D);
-            void* scr = zeros<uint8_t>(attn_scratch_bytes(n, heads, topk, keys));
+            void* scr = zeros<uint8_t>(std::max(attn_scratch_bytes(n, heads, topk, keys),
+                                                idx_topk_scratch_bytes(n, topk, keys)));
             kv_store(d_wkv + (size_t) r0 * kld, d_wkv + (size_t) r0 * kld + D, kld, d_pos + r0, n, ca[i], nullptr);
             idx_prepare(d_wiq + (size_t) r0 * ih * kIdxDim, d_wkw + (size_t) r0 * (kIdxDim + ih), kIdxDim + ih, d_kn, d_kb, 1e-6f,
                         d_pos + r0, n, ih, 0.125f, ca[i], qf, qw, nullptr);
             idx_scores(qf, qw, d_pos + r0, n, ih, topk, ca[i], keys, sc, keys, nullptr);
-            idx_topk(sc, keys, d_pos + r0, n, topk, keys, sel, nullptr);
+            idx_topk(sc, keys, d_pos + r0, n, topk, keys, sel, scr, nullptr);
             sdsa_attend(d_q + (size_t) r0 * heads * D, (int64_t) heads * D, d_pos + r0, sel, n, heads, topk, 0.0625f, ca[i], keys, scr,
                         att, nullptr);
             a_att[i] = host(att, (size_t) n * heads * D);
@@ -1044,11 +1045,12 @@ void test_batch_segs() {
         float *qf = zeros<float>((size_t) R * ih * kIdxDim), *qw = zeros<float>((size_t) R * ih), *sc = zeros<float>((size_t) R * keys);
         int32_t* sel = zeros<int32_t>((size_t) R * topk);
         float* att = zeros<float>((size_t) R * heads * D);
-        void* scr = zeros<uint8_t>(attn_scratch_bytes(R, heads, topk, keys));
+        void* scr = zeros<uint8_t>(std::max(attn_scratch_bytes(R, heads, topk, keys),
+                                            idx_topk_scratch_bytes(R, topk, keys)));
         kv_store_segs(d_wkv, d_wkv + D, kld, d_pos, R, d_ts, LA, fmt, nullptr);
         idx_prepare_segs(d_wiq, d_wkw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, R, ih, 0.125f, d_ts, LA, qf, qw, nullptr);
         idx_scores_segs(qf, qw, d_pos, R, ih, topk, d_ts, LA, keys, sc, keys, nullptr);
-        idx_topk(sc, keys, d_pos, R, topk, keys, sel, nullptr);
+        idx_topk(sc, keys, d_pos, R, topk, keys, sel, scr, nullptr);
         sdsa_attend_segs(d_q, (int64_t) heads * D, d_pos, sel, R, heads, topk, 0.0625f, d_ts, LA, fmt, keys, scr, att, nullptr);
         const auto batt = host(att, (size_t) R * heads * D);
         bool ok = true;

@@ -231,7 +231,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     if (segs) {   // a batch window: one pass (a window's rows fit the scratch), each row against its own session's cache
         if (pass < rows) throw std::runtime_error("mistral5: a batch window's scores do not fit one pass");
         idx_scores_segs(w.qf, w.qw, pos, rows, H, g_.top_k, segs, layer, keys, w.scores, keys, stream_);
-        idx_topk(w.scores, keys, pos, rows, g_.top_k, keys, w.sel, stream_);
+        idx_topk(w.scores, keys, pos, rows, g_.top_k, keys, w.sel, w.attn_scr, stream_);
         sdsa_attend_segs(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, segs, layer, c.fmt, keys, w.attn_scr, w.att,
                          stream_);
         mx8(w, s.out, w.att, rows, out);

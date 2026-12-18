@@ -137,7 +137,8 @@ PromptPlan plan_prompt(const Geometry& g, int rows, int64_t context, uint8_t* ba
     w.att = take_f(pc, R * g.n_head * g.head_dim);
     w.scores = take_f(pc, w.score_cap);
     w.sel = (int32_t*) take(pc, (size_t) w.pass * g.top_k * 4);
-    w.attn_scr = take(pc, attn_scratch_bytes(w.pass, g.n_head, g.top_k, context));
+    w.attn_scr = take(pc, std::max(attn_scratch_bytes(w.pass, g.n_head, g.top_k, context),
+                                   idx_topk_scratch_bytes(w.pass, g.top_k, context)));
     peak = std::max(peak, pc);
 
     // Phase D: MLP / shared_expert / moe_finish / mtp_history pre-sdsa (w.xr is at after_xa; w.xf/w.ffh follow it)
