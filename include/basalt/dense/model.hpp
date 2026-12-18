@@ -58,9 +58,13 @@ struct Layer {
     Linear qkv, z, out;
     const uint16_t* w_ab = nullptr;     ///< bf16 [2 v_heads][n_embd]: the alpha rows, then the beta rows
     const float *dt = nullptr, *ssm_a = nullptr, *conv = nullptr, *gamma = nullptr;
-    // attention: q gives [query | gate] per head
+    // attention: q gives [query | gate] per head, or (attn_gate set) the query alone and the gate its own projection
     Linear q, k, v, o;
+    Linear attn_gate;               ///< the attention output gate's projection (type -1: fused into q)
     const float *q_norm = nullptr, *k_norm = nullptr;
+    const float *post_attn_norm = nullptr, *post_ffw_norm = nullptr;   ///< centered post norms (null: none; Geometry::post_eps)
+    int window = 0;                 ///< attention sliding window (0: the whole context)
+    bool rope = true;               ///< false: a NoPE layer (q and k are not rotated)
     // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: n_ff wide)
     Linear gate, up, down;
     // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
@@ -108,6 +112,10 @@ struct Geometry {
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
+    float post_eps = 0.0f;           ///< the centered post norms' epsilon (0: eps)
+    float output_mult = 1.0f;        ///< the head's scale before the softcap
+    float logit_softcap = 0.0f;      ///< cap * tanh(y * output_mult / cap) on the logits (0: none)
+    bool embed_norm = false;         ///< a weightless RMS norm on the token embedding rows (eps)
     std::vector<Mixer> kinds;
     int64_t context_length = 0;          ///< the longest context the model supports
     int gdn_layers() const;
@@ -121,6 +129,12 @@ struct Geometry {
 struct Weights {
     std::vector<Layer> layers;
     const uint16_t* embd = nullptr;     ///< bf16 [n_vocab][n_embd], device-visible (may be mapped host memory)
+    /// The token embedding as NVFP4_PLANES instead of `embd` (kernels::embed_nvfp4_rows): codes [embd_rows][n_embd / 2]
+    /// and scales in the planes layout (device), the tensor's fp32 scale (device [1]).
+    const uint8_t* embd_planes = nullptr;
+    const uint8_t* embd_scales = nullptr;
+    const float* embd_scale = nullptr;
+    int64_t embd_rows = 0;
     const float* out_norm = nullptr;
     Linear head;
     Mtp mtp;
