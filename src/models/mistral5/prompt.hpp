@@ -32,10 +32,11 @@ class PromptPath {
 public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
-    static constexpr int kExpSubRows = 2048;
+    /// Expert rows a gather/sub-batch takes: one sub-batch per 8192-row chunk reads each layer's experts once a chunk.
+    static constexpr int kExpSubRows = 8192;
     /// VRAM kept beside the prompt workspaces: room for the kernels and decode graphs loaded after the start, and for
     /// the extra chunks of a pass (two chunks at least, wider chunks when it lets a pass cover the read).
-    static constexpr uint64_t kRunHeadroom = 1280ull << 20;
+    static constexpr uint64_t kRunHeadroom = 2304ull << 20;
 
     PromptPath(Mistral5Model& m, Session& s);
     ~PromptPath();

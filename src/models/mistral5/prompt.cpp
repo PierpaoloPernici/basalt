@@ -51,11 +51,12 @@ struct PromptPlan {
 
 // Single-buffer layout for PromptPath: persistent chunk buffers first, then one shared phase arena whose disjoint
 // sub-regions hold (A) moe_start + sub-batched experts, (B) gdp, (C) sdsa, and (D) mlp/shared_expert/moe_finish/mtp_history.
-PromptPlan plan_prompt(const Geometry& g, int rows, int64_t context, uint8_t* base, Work& w) {
+PromptPlan plan_prompt(const Geometry& g, int rows, int64_t context, uint8_t* base, Work& w,
+                       int64_t sub_limit = PromptPath::kExpSubRows) {
     PromptPlan p;
     const int64_t R = rows, E = g.n_embd, F = g.n_ff_exp, LT = g.n_latent, k = g.n_used;
     const int64_t P_all = R * k;
-    const int64_t sub = std::min<int64_t>(R, PromptPath::kExpSubRows);
+    const int64_t sub = std::min<int64_t>(R, sub_limit);
     const int64_t Ps = sub * k;
     const int64_t wide = std::max<int64_t>({g.n_ff, F, (int64_t) g.n_head * g.head_dim, 2 * E});
     const int64_t proj_w = prompt_proj_width(g);
@@ -207,7 +208,10 @@ uint64_t PromptPath::min_reserve_bytes(const Geometry& g, int64_t context) {
 
 uint64_t PromptPath::work_bytes(int rows) const {
     Work w;
-    return plan_prompt(m_.geo(), rows, m_.context(), nullptr, w).budget + 16 * kMiB;
+    // The budget keeps the old sub-batch's FP32 intermediate in the room, so the placement of the experts (and the
+    // rounding of their decode) stays put while the actual allocation uses the fused tile's smaller arena.
+    constexpr int64_t kBudgetSubRows = 2048;
+    return plan_prompt(m_.geo(), rows, m_.context(), nullptr, w, kBudgetSubRows).budget + 16 * kMiB;
 }
 
 bool PromptPath::alloc_all(std::string& err) {
