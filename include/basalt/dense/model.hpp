@@ -194,6 +194,7 @@ struct Options {
     bool vision_video_raster = false;    ///< video patch rows in raster order
     bool vision_video_first_frame_ts = false; ///< video timestamps use the pair's first frame
     int vision_video_max_frames = 768;   ///< video default frame cap
+    double vision_video_fps = 2.0;       ///< video sampling frames per source second
     bool vision_use_ij_pos_encoding = false; ///< image patch position resampling uses (row, col) order
     int vision_video_compression_ratio = 1;  ///< spatial compression of video features before pixel shuffle
     bool vision_lanczos = false;        ///< picture and video frame resize with Pillow-style Lanczos-3 (else bicubic)

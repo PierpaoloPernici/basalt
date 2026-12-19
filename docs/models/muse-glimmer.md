@@ -75,7 +75,9 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
   2 x 2 spatial patch blocks before pixel shuffle (compression ratio 4) and emits the `<|video|>` pad rows with one
   `Time: X.Xs` per group (the first frame's time). `--video-max-tokens` overrides that per-group budget.
   `tools/convert/checkpoint_glimmer.py` validates the checkpoint's `video_processor` block (256 tokens, 600 frames at
-  2 fps, ratio 4, Lanczos, mean/std 0.5) against the engine's constants.
+  2 fps, ratio 4, Lanczos, mean/std 0.5) and writes `clip.vision.video_max_frame_tokens`,
+  `clip.vision.video_max_frames` and `clip.vision.video_fps` into the projector metadata; the loader reads them when
+  present and falls back to the 1.5 defaults (256, 600, 2.0) for older packs.
 - Known limit: multi-GPU is not wired yet (`--gpu-mode` has no mode on this model).
 
 ## Verification
@@ -110,7 +112,9 @@ a two-frame video group of the same bytes produce identical patch rows.
 
 `tests/vision/muse_vision_kernels_test` runs on the GPU without a pack: the 1.5 `use_ij` position resampling against the
 host formula on an 8 x 4 non-square grid (exact; the old swapped order differs) and the 2 x 2 pool against the host BF16
-average (bit for bit), both on a non-square grid. `tests/vision/preprocess_test` checks `resize_lanczos_to` against
+average (bit for bit), both on a non-square grid. `tests/vision/mmproj_meta_test` opens a metadata-only projector with and without the optional
+`clip.vision.video_max_frame_tokens` / `video_max_frames` / `video_fps` keys: present keys are read (and a negative fps
+is refused), missing keys stay 0 for the model defaults. `tests/vision/preprocess_test` checks `resize_lanczos_to` against
 Pillow 12.3's LANCZOS pixels byte for byte (the same 13 x 7 -> 6 x 10 case as the bicubic test), and
 `tests/vision/video_test` checks the Muse video options on the 96 x 64 clip: truncating 4-frame sampling, a 112 x 56
 canvas on the 56-pixel compressed grid, first-frame times and the 56-pixel cap. `tests/models/muse_glimmer/kv_state_test`

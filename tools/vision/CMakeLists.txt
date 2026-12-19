@@ -117,6 +117,9 @@ if(BUILD_TESTING)
   add_executable(pool_encoder_parity ${VISION_ROOT}/tests/vision/pool_encoder_parity.cpp)
   target_link_libraries(pool_encoder_parity PRIVATE vision_cuda)
   target_include_directories(pool_encoder_parity PRIVATE ${VISION_ROOT}/src/vision)
+  # projector metadata: the optional Muse Glimmer video limits and older files without them
+  add_executable(vision_mmproj_meta_test ${VISION_ROOT}/tests/vision/mmproj_meta_test.cpp)
+  target_link_libraries(vision_mmproj_meta_test PRIVATE vision_core)
   # Muse Glimmer's vision kernels: the 1.5 ij position resampling and the video compression 2x2 pool
   add_executable(muse_vision_kernels_test ${VISION_ROOT}/tests/vision/muse_vision_kernels_test.cpp)
   target_link_libraries(muse_vision_kernels_test PRIVATE vision_cuda)

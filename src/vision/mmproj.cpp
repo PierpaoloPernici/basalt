@@ -229,6 +229,9 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     hp_.window_grid = int_param("clip.vision.window_grid", 0, false);
     hp_.use_ij_pos_encoding = num("clip.vision.use_ij_pos_encoding", 0, false) != 0;
     hp_.video_compression_ratio = int_param("clip.vision.video_compression_ratio", 1, false);
+    hp_.video_max_frame_tokens = int_param("clip.vision.video_max_frame_tokens", 0, false);
+    hp_.video_max_frames = int_param("clip.vision.video_max_frames", 0, false);
+    hp_.video_fps = (float) num("clip.vision.video_fps", 0, false);
     hp_.adapter_in = int_param("clip.vision.adapter.in_size", 0, false);
     hp_.adapter_hidden = int_param("clip.vision.adapter.hidden_size", 0, false);
     hp_.max_image_tokens = int_param("clip.vision.max_image_tokens", 0, false);
@@ -251,6 +254,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         !std::isfinite(hp_.eps) || hp_.eps < 0.f || !std::isfinite(hp_.rope_theta) || hp_.rope_theta < 0.f ||
         hp_.patch_temporal <= 0 || hp_.pos_h < 0 || hp_.pos_w < 0 || hp_.window_grid < 0 ||
         hp_.adapter_in < 0 || hp_.adapter_hidden < 0 || hp_.max_image_tokens < 0 ||
+        hp_.video_max_frame_tokens < 0 || hp_.video_max_frames < 0 || !std::isfinite(hp_.video_fps) || hp_.video_fps < 0.f ||
         !std::isfinite(hp_.perception_eps) || hp_.perception_eps < 0.f ||
         ((int) hp_.window_attention.size() != 0 && (int) hp_.window_attention.size() != hp_.layers)) {
         return fail("invalid projector hyper-parameters");

@@ -104,8 +104,10 @@ public:
         model::VideoSpec v;
         v.patch = m_.o.vision_patch;
         v.merge = m_.o.vision_merge;
-        v.max_frame_tokens = m_.o.vision_video_max_tokens;
-        v.max_frames = m_.o.vision_video_max_frames;
+        const auto& hp = m_.mmproj ? m_.mmproj->hp() : vision::Hparams{};
+        v.max_frame_tokens = hp.video_max_frame_tokens > 0 ? hp.video_max_frame_tokens : m_.o.vision_video_max_tokens;
+        v.max_frames = hp.video_max_frames > 0 ? hp.video_max_frames : m_.o.vision_video_max_frames;
+        v.fps = hp.video_fps > 0.f ? (double) hp.video_fps : m_.o.vision_video_fps;
         v.ratio_resize = m_.o.vision_video_ratio_resize;
         v.truncate_sampling = m_.o.vision_video_truncate;
         v.temporal_outer = m_.o.vision_video_temporal_outer;

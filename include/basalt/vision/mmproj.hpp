@@ -36,6 +36,9 @@ struct Hparams {
     bool use_ij_pos_encoding = false;    ///< clip.vision.use_ij_pos_encoding: patch (row, col) resampling order
     int video_compression_ratio = 1;     ///< clip.vision.video_compression_ratio: spatial pooling before pixel shuffle
     int video_pool_factor = 1;           ///< sqrt(video_compression_ratio)
+    int video_max_frame_tokens = 0;      ///< clip.vision.video_max_frame_tokens (0 when the file does not state it)
+    int video_max_frames = 0;            ///< clip.vision.video_max_frames (0 when the file does not state it)
+    float video_fps = 0.f;               ///< clip.vision.video_fps (0 when the file does not state it)
     std::vector<int> window_attention;   ///< clip.vision.window_attention_pattern: 1 window attention, 0 full
 };
 
