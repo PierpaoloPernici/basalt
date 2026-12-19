@@ -62,6 +62,18 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
   in a ring of window + prompt-chunk cells (2,048 + 4,096) and only the 13 full layers are quantized. With NVFP4 on
   the full layers, 1M context fits a 32 GB card (about 3.7 KiB/position plus ~240 MiB of rings); `--kv-resident`
   streaming is not available with a quantized hybrid cache.
+- KV quality against the BF16 reference (`basalt-bench --quality
+  refs/muse-glimmer-1.5-30b/ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864`, all 417
+  conversations / 322,164 rows, `role=assistant`, top 256, bootstrap 2000):
+
+  | KV | KLD mean | KLD p99 | Top-1 | ln(PPL/base) | PPL ratio |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | fp16 | 0.0493 ± 0.0012 | 0.557 | 93.10 ± 0.16% | 0.06836 ± 0.00177 | 1.0708 ± 0.0019 |
+  | int8 hybrid | 0.0492 ± 0.0012 | 0.556 | 93.08 ± 0.16% | 0.06844 ± 0.00177 | 1.0708 ± 0.0019 |
+  | nvfp4 hybrid | 0.0538 ± 0.0013 | 0.609 | 92.78 ± 0.17% | 0.07322 ± 0.00184 | 1.0760 ± 0.0020 |
+
+  int8 is indistinguishable from fp16. nvfp4 is a small but measurable degradation (+0.0045 KLD, -0.32 pp top-1,
+  +0.5% PPL ratio) for about half the KV memory (4.0 GiB vs 7.2 GiB at 1M, both fitting one 32 GB card).
 - Drafter: the pack's DFlash-2 block drafts with `--spec 16` (15 drafts and the anchor); `--spec 0` turns it off. The
   assistant config carries no `output_multiplier` or `final_logit_softcapping` (SGLang parses those as 1.0 and none
   for this draft), so the drafter's block logits are not scaled or softcapped; the pack's optional metadata keys are
