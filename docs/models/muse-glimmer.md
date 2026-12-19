@@ -101,7 +101,18 @@ this check did not). For video, a 56 x 56 still looped as a video is compressed 
 server's prompt loses the corresponding pad tokens; the pooled output follows the reference 2 x 2 average and pixel
 shuffle. The live server with `--vision dynamic` answers image requests (a 64 x 64 four-quadrant picture is read as
 red, green, blue, yellow top-left to bottom-right) and video requests. `tests/vision/video_test` checks the Muse
-sampling, 28-pixel ratio frame sizing, temporal-outer raster patch layout and first-frame timestamps.
+sampling, 28-pixel ratio frame sizing, temporal-outer raster patch layout and first-frame timestamps. The picture
+patch kernel and `patchify_video` now normalize in the same float order `(v * (1/255) - 0.5) * 2`, so a still image and
+a two-frame video group of the same bytes produce identical patch rows.
+
+`tests/vision/muse_vision_kernels_test` runs on the GPU without a pack: the 1.5 `use_ij` position resampling against the
+host formula on an 8 x 4 non-square grid (exact; the old swapped order differs) and the 2 x 2 pool against the host BF16
+average (bit for bit), both on a non-square grid. `tests/models/muse_glimmer/vision_parity_test` (a pack and its GPU)
+checks that the pack carries `clip.vision.use_ij_pos_encoding = 1` and `clip.vision.video_compression_ratio = 4`, then
+takes a constant 112 x 56 picture and compares the embed tap's spatial deltas against the projector's 32 x 32 position
+table in the 1.5 ij order (7e-9 max); for a patterned 112 x 56 still looped as a two-frame group it checks the video
+path emits 2 x 6656 rows and matches an independent CPU reference of the 2 x 2 pool, pixel shuffle and error-function
+GELU adapter built from the picture path's post-ln tap and the pack's adapter weights (relative L2 3.9e-4, max 0.019).
 
 ## Performance
 

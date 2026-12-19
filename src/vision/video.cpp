@@ -117,7 +117,10 @@ void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, cons
     size_t r = 0;
     auto emit = [&](const uint8_t* const fr[2], int y0, int x0, float* d) {
         auto px = [&](const uint8_t* f, int c, int ky, int kx) {
-            return ((float) f[((size_t) (y0 + ky) * canvas.w + x0 + kx) * 3 + c] - 127.5f) / 127.5f;
+            // the same float order as the picture patch kernel (v * (1/255) - 0.5) * 2, so a still picture and a
+            // two-frame group of the same bytes cut identical BF16 patch rows
+            const float v = (float) f[((size_t) (y0 + ky) * canvas.w + x0 + kx) * 3 + c];
+            return 2.0f * (v * (1.0f / 255.0f) - 0.5f);
         };
         if (g.temporal_outer)
             for (int k = 0; k < 2; ++k)

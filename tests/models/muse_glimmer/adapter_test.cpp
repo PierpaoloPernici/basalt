@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
     const program::GpuModes m = ad.gpu_modes();
     check(m.peer == 0 && m.split == 0 && m.tensor == 0, "one card only");
     const model::KvFormats kf = ad.kv_formats();
-    check(kf.size() >= 3 && kf[0].names[0] == "fp16" && kf[1].names[0] == "int8" && kf[2].names[0] == "nvfp4",
+    check(kf.size() >= 3 && std::strcmp(kf[0].name, "fp16") == 0 && std::strcmp(kf[1].name, "int8") == 0 && std::strcmp(kf[2].name, "nvfp4") == 0,
           "fp16 or the hybrid int8/NVFP4 cache");
     const model::TokenNames n = ad.token_names();
     check(n.turn == "<|start|>" && n.image_pad == "<|patch|>" && n.video_pad == "<|video|>",

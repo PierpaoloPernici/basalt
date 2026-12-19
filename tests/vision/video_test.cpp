@@ -88,7 +88,7 @@ void rules() {
     std::vector<float> p;
     patchify_video(fr, 3, c, Geometry{}, p);
     check(p.size() == (size_t) 2 * 4 * 1536, "3 frames of 32x32 make 2 groups of 4 rows of 1536");
-    auto px = [&](int f, int y, int x, int ch) { return ((float) fr[(size_t) f * 3072 + ((size_t) y * 32 + x) * 3 + ch] - 127.5f) / 127.5f; };
+    auto px = [&](int f, int y, int x, int ch) { const float v = (float) fr[(size_t) f * 3072 + ((size_t) y * 32 + x) * 3 + ch]; return 2.0f * (v * (1.0f / 255.0f) - 0.5f); };
     check(p[0] == px(0, 0, 0, 0) && p[256] == px(1, 0, 0, 0) && p[512] == px(0, 0, 0, 1) && p[1536 + 17] == px(0, 1, 17, 0),
           "row order: channel, then frame, then pixel; then the next patch in merge order");
     check(p[(size_t) 4 * 1536] == px(2, 0, 0, 0) && p[(size_t) 4 * 1536 + 256] == px(2, 0, 0, 0), "the odd last frame is repeated");
@@ -109,7 +109,7 @@ void rules() {
     std::vector<float> mp;
     patchify_video(mfr, 2, mc, mg, mp);
     check(mp.size() == (size_t) 8 * 1176, "2 frames of 56x28 make 8 patches of 1176 values");
-    auto mpx = [&](int f, int y, int x, int ch) { return ((float) mfr[(size_t) f * 56 * 28 * 3 + ((size_t) y * 56 + x) * 3 + ch] - 127.5f) / 127.5f; };
+    auto mpx = [&](int f, int y, int x, int ch) { const float v = (float) mfr[(size_t) f * 56 * 28 * 3 + ((size_t) y * 56 + x) * 3 + ch]; return 2.0f * (v * (1.0f / 255.0f) - 0.5f); };
     check(mp[0] == mpx(0, 0, 0, 0) && mp[196] == mpx(0, 0, 0, 1) && mp[588] == mpx(1, 0, 0, 0),
           "temporal-outer layout: frame, channel, row, column");
     check(mp[(size_t) 2 * 1176] == mpx(0, 0, 28, 0), "raster patch order");
