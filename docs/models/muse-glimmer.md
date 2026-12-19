@@ -46,9 +46,10 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
   layers and full attention on the rest with a full final layer, 2D axial rotary positions, a 32 x 32 position table
   resampled bilinearly, pixel shuffle 2, at most 4,096 tokens a picture. A 2-layer GELU adapter (1,536 to 6,144)
   projects to the text width and a weightless RMS norm closes it. The learned 32 x 32 position table is resampled
-  with the 1.5 `use_ij_pos_encoding` row/column order. Video: 2 fps, up to 600 frames, 2-frame temporal patches,
-  spatial compression ratio 4 (a 2 x 2 average over the patch grid before pixel shuffle), at most 256 tokens a frame
-  before that compression (64 after).
+  with the 1.5 `use_ij_pos_encoding` row/column order. Pictures and video frames are resized with Pillow's Lanczos-3
+  filter (`processor_config.json` `resample = 1`). Video: 2 fps, up to 600 frames, 2-frame temporal patches,
+  spatial compression ratio 4 (a 2 x 2 average over the patch grid before pixel shuffle), at most 256 compressed
+  tokens a group after a canvas on 56-pixel compressed cells (`patch 14 * merge 2 * pool 2`).
 
 ## Prompt and decode
 
@@ -69,10 +70,12 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
   patch grid (28-pixel merged cells, at most 4,096 merged tokens) and encoded on the card by the 50-layer vision tower;
   the text model then reads its rows at the `<|patch|>` positions.
 - Video: `--vision dynamic` decodes/samples at 2 fps (up to 600 frames, even count rounded down), resizes each frame
-  to its aspect-ratio canvas under 256 merged tokens, cuts frames into two-frame temporal groups, encodes each group
-  with both temporal taps, averages the 2 x 2 spatial patch blocks before pixel shuffle (compression ratio 4) and
-  emits the `<|video|>` pad rows with one `Time: X.Xs` per group (the first frame's time). `--video-max-tokens`
-  overrides the per-frame budget before the 2 x 2 pooling.
+  to its aspect-ratio canvas on 56-pixel compressed cells (patch 14 x merge 2 x pool 2) under 256 compressed tokens
+  per group, cuts frames into two-frame temporal groups, encodes each group with both temporal taps, averages the
+  2 x 2 spatial patch blocks before pixel shuffle (compression ratio 4) and emits the `<|video|>` pad rows with one
+  `Time: X.Xs` per group (the first frame's time). `--video-max-tokens` overrides that per-group budget.
+  `tools/convert/checkpoint_glimmer.py` validates the checkpoint's `video_processor` block (256 tokens, 600 frames at
+  2 fps, ratio 4, Lanczos, mean/std 0.5) against the engine's constants.
 - Known limit: multi-GPU is not wired yet (`--gpu-mode` has no mode on this model).
 
 ## Verification
@@ -107,7 +110,14 @@ a two-frame video group of the same bytes produce identical patch rows.
 
 `tests/vision/muse_vision_kernels_test` runs on the GPU without a pack: the 1.5 `use_ij` position resampling against the
 host formula on an 8 x 4 non-square grid (exact; the old swapped order differs) and the 2 x 2 pool against the host BF16
-average (bit for bit), both on a non-square grid. `tests/models/muse_glimmer/vision_parity_test` (a pack and its GPU)
+average (bit for bit), both on a non-square grid. `tests/vision/preprocess_test` checks `resize_lanczos_to` against
+Pillow 12.3's LANCZOS pixels byte for byte (the same 13 x 7 -> 6 x 10 case as the bicubic test), and
+`tests/vision/video_test` checks the Muse video options on the 96 x 64 clip: truncating 4-frame sampling, a 112 x 56
+canvas on the 56-pixel compressed grid, first-frame times and the 56-pixel cap. `tests/models/muse_glimmer/kv_state_test`
+(a pack and its GPU) prefills 6,600 tokens with `--kv nvfp4` and the DFlash-2 drafter on so the 39 sliding-window rings
+wrap past their 6,144-cell cap, asks the drafter for 15 drafts, saves and restores the conversation state (same bytes,
+same 24 greedy tokens after restore), then fills to 12 positions before the 8,192 context end and checks drafting
+falls back to plain decode while the last tokens still decode. `tests/models/muse_glimmer/vision_parity_test` (a pack and its GPU)
 checks that the pack carries `clip.vision.use_ij_pos_encoding = 1` and `clip.vision.video_compression_ratio = 4`, then
 takes a constant 112 x 56 picture and compares the embed tap's spatial deltas against the projector's 32 x 32 position
 table in the 1.5 ij order (7e-9 max); for a patterned 112 x 56 still looped as a two-frame group it checks the video

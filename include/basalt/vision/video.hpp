@@ -28,6 +28,8 @@ struct VideoOptions {
     int64_t max_held_pixels = 256ll << 20;
     bool ratio_resize = false;         ///< fit each frame by aspect-ratio patch grid (smart_resize) instead of volume
     int patch = 16, merge = 2, max_frame_tokens = 4096;   ///< geometry and per-frame token cap for ratio_resize
+    int pool_factor = 1;               ///< spatial compression folded into ratio_resize: cell = patch * merge * pool_factor
+    bool lanczos = false;              ///< resize frames with Pillow-style Lanczos-3 (else bicubic)
     bool truncate_sampling = false;    ///< sample indices cast from linspace (truncating), frame count forced even
     bool temporal_outer = false;       ///< patch rows (temporal, channel, row, col), else (channel, temporal, ...)
     bool raster_patches = false;       ///< patch rows in raster order, not 2x2 merge order

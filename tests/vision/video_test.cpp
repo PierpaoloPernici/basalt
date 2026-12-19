@@ -97,8 +97,11 @@ void rules() {
     mo.truncate_sampling = true;
     mo.max_frames = 600;
     check(join(sample_indices(25, 10.0, mo)) == "0,8,16,24", "25 frames at 10 fps sample 4 (truncating linspace)");
-    const Size mz = fit_size_ratio(96, 64, 14, 2, 256);
-    check(mz.w == 84 && mz.h == 56, "96x64 fits an 84x56 canvas (28-pixel cells, at most 256 tokens)");
+    // Muse 1.5 video frames resize on compressed cells: patch 14 * merge 2 * pool sqrt(ratio 4) = 56 pixels, capped
+    // at 256 final tokens per group (the same patch*merge*pool_factor cell also covers the image processor's 28 here
+    // when pool_factor is passed in the patch argument).
+    const Size mz = fit_size_ratio(96, 64, 14 * 2, 2, 256);
+    check(mz.w == 112 && mz.h == 56, "96x64 fits a 112x56 video canvas on 56-pixel compressed cells");
     check(group_times({0, 8, 16, 24}, 10.0, true)[0] == 0.0 && group_times({0, 8, 16, 24}, 10.0, true)[1] == 1.6,
           "Muse times are the pair's first frame");
     Geometry mg;
@@ -168,6 +171,20 @@ void fixture(const std::string& clip) {
     check(v.total == 25 && v.fps == 10.0, "25 frames at 10 fps");
     check(join(v.indices) == "0,6,12,18,24" && v.canvas.w == 96 && v.canvas.h == 64 && v.groups() == 3,
           "5 frames sampled onto a 96x64 canvas, 3 groups");
+    // Muse 1.5 video rules on the same clip: truncating even sampling, 56-pixel compressed cells, Lanczos resize,
+    // temporal-outer raster patches and first-frame timestamps.
+    VideoOptions mo;
+    mo.ratio_resize = true; mo.patch = 14; mo.merge = 2; mo.pool_factor = 2; mo.max_frame_tokens = 256;
+    mo.truncate_sampling = true; mo.max_frames = 600; mo.temporal_outer = true; mo.raster_patches = true;
+    mo.first_frame_timestamps = true; mo.lanczos = true;
+    Video mv;
+    err.clear();
+    check(read_video(clip, mo, mv, err), "the clip decodes under the Muse video options" + (err.empty() ? "" : ": " + err));
+    check(join(mv.indices) == "0,8,16,24" && mv.groups() == 2, "25 frames at 10 fps sample 4 (0,8,16,24), 2 groups");
+    check(mv.canvas.w == 112 && mv.canvas.h == 56 && mv.canvas.w % 56 == 0 && mv.canvas.h % 56 == 0,
+          "the 96x64 clip lands on a 112x56 compressed-grid canvas");
+    const std::vector<double> mts = group_times(mv.indices, mv.fps, true);
+    check(mts.size() == 2 && mts[0] == 0.0 && mts[1] == 1.6, "Muse group times use the first frame of each pair");
     // what the reference decoded (PyAV, rgb24): every channel's sum over the five frames; one step per pixel at most
     const long long want[3] = {1572831, 1479227, 1484999};
     long long got[3] = {0, 0, 0};

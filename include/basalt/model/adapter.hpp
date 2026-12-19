@@ -201,6 +201,7 @@ struct VideoSpec {
     bool raster_patches = false;      ///< patch rows in raster order (not 2x2 merge order)
     bool first_frame_timestamps = false;  ///< one prompt time per pair: the pair's first frame (not the mean)
     int compression_ratio = 1;        ///< spatial averaging (sqrt x sqrt) before pixel shuffle, 1: none
+    bool lanczos = false;             ///< frame resize with Pillow-style Lanczos-3 (else bicubic)
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).

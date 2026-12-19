@@ -351,7 +351,8 @@ struct Reader {
 // PyAV does, resize to the canvas and write the slot. The first error stops the rest.
 class Converters {
 public:
-    Converters(const Ffmpeg& f, const ff::AbiRow& a, Video& v, int n) : F(f), A(a), V(v), n_(n) {}
+    Converters(const Ffmpeg& f, const ff::AbiRow& a, Video& v, int n, bool lanczos)
+        : F(f), A(a), V(v), n_(n), lanczos_(lanczos) {}
     Converters(const Converters&) = delete;
     Converters& operator=(const Converters&) = delete;
     ~Converters() { finish(); }
@@ -505,7 +506,7 @@ private:
             for (int r = 1; r < h; ++r)   // row 0 is in place; a row's source and destination can overlap
                 std::memmove(img.rgb.data() + (size_t) r * w * 3, img.rgb.data() + (size_t) r * stride, (size_t) w * 3);
         img.rgb.resize((size_t) w * h * 3);
-        const Image c = video_frame_to_canvas(img, V.canvas);
+        const Image c = lanczos_ ? resize_lanczos_to(img, V.canvas.w, V.canvas.h) : video_frame_to_canvas(img, V.canvas);
         std::memcpy(&V.frames[j.slot * c.rgb.size()], c.rgb.data(), c.rgb.size());
         return "";
     }
@@ -521,6 +522,7 @@ private:
     std::vector<std::thread> threads_;
     std::string error_;
     bool done_ = false;
+    bool lanczos_ = false;
     double convert_ms_ = 0;
 };
 
@@ -605,7 +607,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     const int64_t n = (int64_t) out.indices.size();
     // Sampled frames go to converters on worker threads (to RGB with the frame's own colour matrix, then resized
     // to the canvas); a frame NVDEC decoded is copied to the host first, the others never leave the device.
-    Converters conv(*F, a, out, (int) n);
+    Converters conv(*F, a, out, (int) n, o.lanczos);
     size_t k = 0;
     int64_t i = 0;
     int r;
@@ -624,7 +626,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             out.decoder = ff::field<int>(rd.frm, ff::kFrameFormat) == a.pix_fmt_cuda ? "nvdec"
                         : o.gpu < 0 ? "cpu"
                         : "cpu, " + (rd.nvdec_why.empty() ? std::string("NVDEC refused the stream") : rd.nvdec_why);
-            out.canvas = o.ratio_resize ? fit_size_ratio(w, h, o.patch, o.merge, o.max_frame_tokens)
+            out.canvas = o.ratio_resize ? fit_size_ratio(w, h, o.patch * o.pool_factor, o.merge, o.max_frame_tokens)
                                         : fit_video((int) n, w, h, o);
             if (out.canvas.w == 0) { err = "the video's frames are " + std::to_string(w) + "x" + std::to_string(h) + ", too narrow"; break; }
             if (n * out.canvas.w * (int64_t) out.canvas.h > o.max_held_pixels) {

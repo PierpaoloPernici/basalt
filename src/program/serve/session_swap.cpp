@@ -234,23 +234,26 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         vo.max_frames = spec.max_frames;
         vo.ratio_resize = spec.ratio_resize;
         vo.truncate_sampling = spec.truncate_sampling;
+        const int pool = (int) std::lround(std::sqrt((double) std::max(1, spec.compression_ratio)));
+        const int f = geo.patch * geo.merge * (pool > 0 ? pool : 1);
         vo.patch = spec.patch; vo.merge = spec.merge; vo.max_frame_tokens = spec.max_frame_tokens;
+        vo.pool_factor = pool > 0 ? pool : 1;
+        vo.lanczos = spec.lanczos;
         vo.temporal_outer = spec.temporal_outer; vo.raster_patches = spec.raster_patches;
         vo.first_frame_timestamps = spec.first_frame_timestamps;
         vo.group_tokens = geo.max_tokens;
         basalt::vision::Video v;
         const auto te = Clock::now();
-        if (!session().reads_patches()) fail = "this model reads no video";
+        if (pool < 1 || pool * pool != spec.compression_ratio) fail = "the model's video compression ratio is not a positive perfect square";
+        else if (!session().reads_patches()) fail = "this model reads no video";
         else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
         } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
         } else {
             std::vector<float> patches, rows;
             basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
             std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
-            const int pool = (int) std::lround(std::sqrt((double) std::max(1, spec.compression_ratio)));
-            const int f = geo.patch * geo.merge * (pool > 0 ? pool : 1);
             const int groups = v.groups(), nx = v.canvas.w / f, ny = v.canvas.h / f;
-            if (pool < 1 || pool * pool != spec.compression_ratio || v.canvas.w % f != 0 || v.canvas.h % f != 0) {
+            if (v.canvas.w % f != 0 || v.canvas.h % f != 0) {
                 fail = "the video canvas is not divisible by the model's compressed patch grid";
             } else if (groups <= 0) {
                 fail = "video has no frames";

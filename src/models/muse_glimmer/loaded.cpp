@@ -68,6 +68,7 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.vision_video_raster = true;
     o.vision_video_first_frame_ts = true;
     o.vision_video_max_frames = 600;
+    o.vision_lanczos = true;   // processor_config.json: resample = 1 (PIL LANCZOS) for pictures and video frames
     return o;
 }
 

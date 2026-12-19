@@ -156,24 +156,20 @@ double cubic(double x) {
     return 0.0;
 }
 
-inline uint8_t clip8(int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); }
-
-#if defined(BASALT_ARCH_X86)
-bool use_avx2() {
-    static const bool ok = basalt::platform::cpu_has_avx2();
-    return ok;
+double lanczos3(double x) {
+    x = std::fabs(x);
+    if (x == 0.0) return 1.0;
+    if (x >= 3.0) return 0.0;
+    constexpr double kPi = 3.141592653589793238462643383279502884;
+    const double px = kPi * x;
+    return 3.0 * std::sin(px) * std::sin(px / 3.0) / (px * px);
 }
-#endif
 
-}  // namespace
-
-namespace detail {
-
-Taps make_taps(int in, int out) {
+detail::Taps make_taps_with(int in, int out, double support_units, double (*filter)(double)) {
     const double scale = (double) in / out;
     const double fscale = std::max(1.0, scale);
-    const double support = 2.0 * fscale;
-    Taps t;
+    const double support = support_units * fscale;
+    detail::Taps t;
     t.ksize = (int) std::ceil(support) * 2 + 1;
     t.start.resize(out);
     t.count.resize(out);
@@ -189,13 +185,13 @@ Taps make_taps(int in, int out) {
         const double ss = 1.0 / fscale;
         double sum = 0.0;
         for (int i = 0; i < hi; ++i) {
-            tmp[i] = cubic((i + lo - center + 0.5) * ss);
+            tmp[i] = filter((i + lo - center + 0.5) * ss);
             sum += tmp[i];
         }
         for (int i = 0; i < hi; ++i) {
             const double v = sum != 0.0 ? tmp[i] / sum : tmp[i];
-            const double s = v * (double) (1 << kBicubicBits);
-            t.w[(size_t) o * t.ksize + i] = (int32_t) (s + (v < 0 ? -0.5 : 0.5));
+            const double sv = v * (double) (1 << detail::kBicubicBits);
+            t.w[(size_t) o * t.ksize + i] = (int32_t) (sv + (v < 0 ? -0.5 : 0.5));
         }
         t.start[o] = lo;
         t.count[o] = hi;
@@ -204,6 +200,23 @@ Taps make_taps(int in, int out) {
     t.max_count = max_cnt;
     return t;
 }
+
+inline uint8_t clip8(int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); }
+
+#if defined(BASALT_ARCH_X86)
+bool use_avx2() {
+    static const bool ok = basalt::platform::cpu_has_avx2();
+    return ok;
+}
+#endif
+
+}  // namespace
+
+namespace detail {
+
+Taps make_taps(int in, int out) { return make_taps_with(in, out, 2.0, cubic); }
+
+Taps make_lanczos_taps(int in, int out) { return make_taps_with(in, out, 3.0, lanczos3); }
 
 void resample_x_scalar(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const Taps& t) {
     for (int y = 0; y < ih; ++y) {
@@ -297,18 +310,21 @@ void resample_y_row_ring(const uint8_t* ring, int ring_cap, int start_slot, int 
     detail::resample_y_row_ring_scalar(ring, ring_cap, start_slot, cnt, k, dst_row, row_bytes);
 }
 
-Image resize_bicubic(const Image& s, int ow, int oh) {
+Image resize_filter(const Image& s, int ow, int oh, bool lanczos) {
     Image d;
     d.w = ow;
     d.h = oh;
     const bool hx = ow != s.w, hy = oh != s.h;
+    const auto taps = [lanczos](int in, int out) {
+        return lanczos ? detail::make_lanczos_taps(in, out) : detail::make_taps(in, out);
+    };
     if (hx && hy) {
         // horizontal pass first, as torchvision's resize (the processors' own) and Pillow up to 12.3 do; Pillow 13 runs
         // the vertical pass first when the height shrinks by more than twice what the width does.
         // Stream 8-row horizontal batches through an L2-resident ring buffer instead of materialising the full ow x s.h
         // intermediate image, keeping the exact same uint8 intermediate values byte for byte.
-        const auto tx = detail::make_taps(s.w, ow);
-        const auto ty = detail::make_taps(s.h, oh);
+        const auto tx = taps(s.w, ow);
+        const auto ty = taps(s.h, oh);
         d.rgb.resize((size_t) ow * oh * 3);
         if (s.w <= 0 || s.h <= 0 || ow <= 0 || oh <= 0) return d;
         const int ring_cap = std::min(s.h, (ty.max_count + 15) & ~7);
@@ -330,10 +346,10 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
         }
     } else if (hx) {
         d.rgb.resize((size_t) ow * s.h * 3);
-        resample_x(s.rgb.data(), d.rgb.data(), s.w, s.h, ow, detail::make_taps(s.w, ow));
+        resample_x(s.rgb.data(), d.rgb.data(), s.w, s.h, ow, taps(s.w, ow));
     } else if (hy) {
         d.rgb.resize((size_t) s.w * oh * 3);
-        resample_y(s.rgb.data(), d.rgb.data(), s.w, oh, detail::make_taps(s.h, oh));
+        resample_y(s.rgb.data(), d.rgb.data(), s.w, oh, taps(s.h, oh));
     } else {
         d.rgb = s.rgb;
     }
@@ -342,10 +358,12 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
 
 }  // namespace
 
-Image resize_bicubic_to(const Image& src, int w, int h) { return resize_bicubic(src, w, h); }
+Image resize_bicubic_to(const Image& src, int w, int h) { return resize_filter(src, w, h, false); }
+
+Image resize_lanczos_to(const Image& src, int w, int h) { return resize_filter(src, w, h, true); }
 
 Image to_canvas(const Image& src, Size target) {
-    return resize_bicubic(src, target.w, target.h);
+    return resize_filter(src, target.w, target.h, false);
 }
 
 void normalize_planar(const Image& c, std::vector<float>& out) {

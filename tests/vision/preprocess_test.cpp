@@ -110,6 +110,28 @@ int main() {
                      got.rgb.size());
         ++failures;
     }
+    // Pillow 12.3 Image.resize((6, 10), LANCZOS) of the same source (resample = 1 of the Muse Glimmer processors)
+    const std::vector<uint8_t> want_lanczos = {
+          3,53,103,18,68,118,34,84,134,48,98,148,64,114,164,79,129,179,
+          10,60,110,26,76,126,43,93,143,57,107,157,74,124,174,89,139,189,
+          22,72,122,40,90,140,58,108,158,75,125,175,94,144,194,113,163,213,
+          30,80,130,49,99,149,69,119,169,89,139,189,109,159,209,129,179,229,
+          40,90,140,61,111,161,82,132,182,104,154,204,128,178,228,127,177,220,
+          49,99,149,71,121,171,95,145,195,115,165,214,128,178,226,130,180,248,
+          59,109,159,82,132,182,109,159,209,120,170,220,121,171,223,148,198,241,
+          68,118,168,92,142,192,122,172,221,124,174,225,135,185,255,168,218,95,
+          80,130,180,107,157,207,132,182,231,132,182,236,158,208,148,172,222,1,
+          86,136,186,116,166,216,135,185,234,139,189,245,168,218,37,167,217,3
+    };
+    const Image got_l = resize_lanczos_to(src, 6, 10);
+    if (got_l.w != 6 || got_l.h != 10 || got_l.rgb != want_lanczos) {
+        size_t at = 0;
+        while (at < got_l.rgb.size() && at < want_lanczos.size() && got_l.rgb[at] == want_lanczos[at]) ++at;
+        std::fprintf(stderr, "FAIL resize_lanczos_to 13x7 -> 6x10: %dx%d, first diff at %zu (got %d want %d)\n",
+                     got_l.w, got_l.h, at, at < got_l.rgb.size() ? (int) got_l.rgb[at] : -1,
+                     at < want_lanczos.size() ? (int) want_lanczos[at] : -1);
+        ++failures;
+    }
 
     // a picture at the top left of whole merge groups (4-pixel patches, 8-pixel groups: 11 x 5 on 16 x 8), -1 past it on the
     // 0-255 scale, each value (v - 255 mean) / (255 std); rows in merge order, each channel, row, column

@@ -1,4 +1,4 @@
-// src/vision/preprocess_internal.hpp - internal bicubic resampling taps and ISA kernels.
+// src/vision/preprocess_internal.hpp - internal bicubic/Lanczos resampling taps and ISA kernels.
 #pragma once
 
 #include "basalt/platform/compiler.hpp"
@@ -20,6 +20,8 @@ struct Taps {
 };
 
 Taps make_taps(int in, int out);
+/// Taps of a separable Lanczos-3 resample (support 3) from `in` to `out` samples, 22-bit fixed point.
+Taps make_lanczos_taps(int in, int out);
 
 void resample_x_scalar(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const Taps& t);
 void resample_y_scalar(const uint8_t* src, uint8_t* dst, int iw, int oh, const Taps& t);

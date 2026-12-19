@@ -196,6 +196,7 @@ struct Options {
     int vision_video_max_frames = 768;   ///< video default frame cap
     bool vision_use_ij_pos_encoding = false; ///< image patch position resampling uses (row, col) order
     int vision_video_compression_ratio = 1;  ///< spatial compression of video features before pixel shuffle
+    bool vision_lanczos = false;        ///< picture and video frame resize with Pillow-style Lanczos-3 (else bicubic)
     bool vision_encoding_given = false;      ///< the two fields above override the projector file's values
     std::string arch;                   ///< the architecture name, for messages
 };

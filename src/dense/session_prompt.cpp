@@ -66,7 +66,8 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
                                     : vision::fit_size(img.w, img.h, vision::Geometry{patch, merge, m_.o.vision_min_tokens,
                                                                                       m_.o.vision_max_tokens});
         if (sz.w <= 0 || sz.h <= 0) return fail(err + "the picture's canvas is invalid");
-        const vision::Image canvas = vision::to_canvas(img, sz);
+        const vision::Image canvas = m_.o.vision_lanczos ? vision::resize_lanczos_to(img, sz.w, sz.h)
+                                                          : vision::to_canvas(img, sz);
         const int nx = sz.w / (patch * merge), ny = sz.h / (patch * merge);
         if (Result r = encode_picture(canvas, nx * ny, rows); !r.ok()) return r;
         n_rows = (int) (rows.size() / (size_t) g_.n_embd);

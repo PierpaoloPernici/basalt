@@ -420,6 +420,17 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
         raise S.ConvertError("processor_config.json: an image processor other than patch 14, temporal 2, merge 2, 4096 tokens")
     if ip.get("do_normalize") is not True or ip.get("do_rescale") is not True:
         raise S.ConvertError("processor_config.json: the image processor does not rescale and normalise")
+    if ip.get("resample") != 1 or ip.get("image_mean") != [0.5, 0.5, 0.5] or ip.get("image_std") != [0.5, 0.5, 0.5]:
+        raise S.ConvertError("processor_config.json: the image processor is not LANCZOS with mean/std 0.5")
+    vp = pp.get("video_processor", {})
+    if (int(vp.get("patch_size", 0)) != 14 or int(vp.get("temporal_patch_size", 0)) != 2 or
+            int(vp.get("merge_size", 0)) != 2 or int(vp.get("max_video_frame_tokens", 0)) != 256 or
+            int(vp.get("num_frames", 0)) != 600 or float(vp.get("fps", 0)) != 2.0 or
+            int(vp.get("video_compression_ratio", 0)) != video_ratio or
+            vp.get("do_normalize") is not True or vp.get("do_rescale") is not True or vp.get("do_sample_frames") is not True or
+            vp.get("resample") != 1 or vp.get("image_mean") != [0.5, 0.5, 0.5] or vp.get("image_std") != [0.5, 0.5, 0.5]):
+        raise S.ConvertError("processor_config.json: the video processor is not patch 14, temporal 2, merge 2, "
+                             "256 tokens, 600 frames at 2 fps, ratio 4, LANCZOS mean/std 0.5")
     h, ff, patch, temporal, merge = 1536, 8960, 14, 2, 2
     grid_side = 32
     window_side = int(vc["pos_emb_height"])     # patches across a window (32 x 32 patches = 448 px)
