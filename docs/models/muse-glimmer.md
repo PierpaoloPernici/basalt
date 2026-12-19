@@ -54,6 +54,9 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
 ## Prompt and decode
 
 - Recommended sampling (the pack's `general.sampling.*`): temperature 1.0, top p 0.95, top k 64.
+- Reply length: Basalt has no server-side default `max_tokens`; a request that omits `max_tokens` and
+  `max_completion_tokens` may use the remaining context. Meta's serving default is 16,384 tokens: the client can send
+  `max_tokens: 16384` (an explicit value always wins; `0` or `-1` keeps the remaining context).
 - Reasoning effort: `low`, `medium`, `high`, `xhigh` (the template's default is `xhigh`). The template has no switch
   off; thinking off renders as `low`, its least level. Common client spellings: `max` is `xhigh`, and `minimal` is off.
 - The serve dialect is `muse_glimmer`: the pack's Atem template, `to=self` reasoning blocks, `to=user` / `to=commentary`
