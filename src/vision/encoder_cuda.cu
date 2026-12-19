@@ -7,13 +7,11 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-
 #include "basalt/vision/preprocess.hpp"
 #include "hy4_weights.hpp"
 #include "vision_kernels.cuh"
@@ -115,18 +113,7 @@ struct CudaEncoder::Impl {
     // stream through two device slots, each copied in while the layer before it runs: the region holds the weights before the
     // layers, two layers and the work buffers
     bool pool = false;
-    // Muse Glimmer's vision tower (projector muse_glimmerv): a picture on whole 28-pixel cells, 50 layers of 1536 wide,
-    // 16 heads of 96, 32 x 32-patch windows, 2D axial RoPE, a 32 x 32 position table, pixel shuffle 2, a 2-layer GELU
-    // adapter and a weightless RMS norm.
-    bool muse = false;
-    int muse_patch = 14, muse_temporal = 2, muse_pos_rows = 1024, muse_win = 32;
-    bool muse_use_ij = false;
-    int muse_video_pool = 1;
-    float muse_perception_eps = 1e-5f;
-    std::vector<uint8_t> muse_window;
-    size_t o_mprew = 0, o_mpreb = 0, o_mfc1 = 0, o_mfc2 = 0, o_mproj = 0;
-    float *mprew = nullptr, *mpreb = nullptr;
-    __nv_bfloat16 *mfc1 = nullptr, *mfc2 = nullptr, *mproj = nullptr;
+#include "encoder_muse_fields.inc"
     size_t o_layers = 0, layer_bytes = 0;      // the layers' first byte in the image, one layer's bytes
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t copied[2] = {}, done[2] = {};  // a slot's layer is in; the layer in a slot is spent
@@ -542,81 +529,7 @@ struct CudaEncoder::Impl {
         return true;
     }
 
-    // The Muse Glimmer vision tower's weight image: patch embed, position table, layer norms and biases, q/k/v/o and
-    // ffn matrices bf16, ln_pre and ln_post F32, the adapter fc1/fc2 and input projection bf16.
-    bool stage_muse(const Mmproj& m, bool pinned, std::string& e) {
-        const Hparams& h = m.hp();
-        layers = h.layers; proj = h.proj; eps = h.eps;
-        size_t cur = 0;
-        auto take = [&](size_t bytes) { const size_t o = cur; cur += up(bytes); return o; };
-        o_wpatch16 = take((size_t) ME * 2 * 3 * 14 * 14 * 2);
-        o_pos = take((size_t) ME * muse_pos_rows * 4);
-        o_postw = take((size_t) ME * 4); o_postb = take((size_t) ME * 4);   // ln_post
-        o_mprew = take((size_t) ME * 4); o_mpreb = take((size_t) ME * 4);   // ln_pre
-        o_mfc1 = take((size_t) 4096 * 6144 * 2);
-        o_mfc2 = take((size_t) 4096 * 4096 * 2);
-        o_mproj = take((size_t) proj * 4096 * 2);
-        LO.assign(layers, {});
-        for (LayerOff& y : LO) {
-            y.ln1w = take(ME * 4); y.ln1b = take(ME * 4); y.ln2w = take(ME * 4); y.ln2b = take(ME * 4);
-            y.bqkv = take((size_t) 3 * ME * 4); y.bo = take(ME * 4); y.bup = take((size_t) F * 4); y.bdown = take(ME * 4);
-            y.wqkv = take((size_t) 3 * ME * ME * 2); y.wo = take((size_t) ME * ME * 2);
-            y.wup = take((size_t) F * ME * 2); y.wdown = take((size_t) ME * F * 2);
-        }
-        wbytes = cur;
-        release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                image = nullptr; image_device = -1;
-                e = "cannot pin the encoder weights";
-                return false;
-            }
-            image_pinned = true;
-        } else {
-            image = (uint8_t*) std::malloc(wbytes);
-            image_pinned = false; image_device = -1;
-            if (!image) { e = "out of memory"; return false; }
-        }
-        std::memset(image, 0, wbytes);
-        std::string er;
-        bool ok = true;
-        auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
-            const auto* t = m.need(n, type, count, er);
-            if (!t) { ok = false; return; }
-            std::memcpy(image + off, t->data, (size_t) count * esize);
-        };
-        auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
-        auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
-        b16(o_wpatch16, "v.patch_embd.weight", (int64_t) ME * 2 * 3 * 14 * 14);
-        f32(o_pos, "v.position_embd.weight", (int64_t) ME * muse_pos_rows);
-        f32(o_mprew, "v.ln_pre.weight", ME); f32(o_mpreb, "v.ln_pre.bias", ME);
-        f32(o_postw, "v.ln_post.weight", ME); f32(o_postb, "v.ln_post.bias", ME);
-        b16(o_mfc1, "mm.adapter.fc1.weight", (int64_t) 4096 * 6144);
-        b16(o_mfc2, "mm.adapter.fc2.weight", (int64_t) 4096 * 4096);
-        b16(o_mproj, "mm.input_projection.weight", (int64_t) proj * 4096);
-        for (int l = 0; ok && l < layers; ++l) {
-            const std::string p = "v.blk." + std::to_string(l) + ".";
-            const LayerOff& y = LO[l];
-            f32(y.ln1w, p + "ln1.weight", ME); f32(y.ln1b, p + "ln1.bias", ME);
-            f32(y.ln2w, p + "ln2.weight", ME); f32(y.ln2b, p + "ln2.bias", ME);
-            f32(y.bo, p + "attn_out.bias", ME);
-            f32(y.bup, p + "ffn_up.bias", F); f32(y.bdown, p + "ffn_down.bias", ME);
-            static const char* const qkv[3] = {"attn_q", "attn_k", "attn_v"};
-            for (int i = 0; i < 3; ++i) {
-                f32(y.bqkv + (size_t) i * ME * 4, p + qkv[i] + ".bias", ME);
-                b16(y.wqkv + (size_t) i * ME * ME * 2, p + qkv[i] + ".weight", (int64_t) ME * ME);
-            }
-            b16(y.wo, p + "attn_out.weight", (int64_t) ME * ME);
-            b16(y.wup, p + "ffn_up.weight", (int64_t) F * ME);
-            b16(y.wdown, p + "ffn_down.weight", (int64_t) ME * F);
-        }
-        if (!ok) { e = er; release_image(); return false; }
-        return true;
-    }
+#include "encoder_muse_stage.inc"
 
     // The pooled tower's weight image: the patch product and every matrix bf16 (the file's F32 patch convolution holds bf16
     // values), q, k and v one product, the gate and up products one, the norms and the position tables F32.
@@ -973,172 +886,7 @@ struct CudaEncoder::Impl {
         if (tap) tap("out", out.data(), out.size());
         return true;
     }
-    // The Muse Glimmer tower: 14-pixel patches with two temporal taps, 1536 wide, 16 heads of 96, window attention over
-    // 32 x 32 patches on 3 of 4 layers, full attention on every fourth layer and the last, axial 2D RoPE, a 32 x 32
-    // position table, pixel shuffle 2, the 2-layer erf-GELU adapter, the input projection and the weightless RMS norm.
-    bool muse_windows(int gx, int gy, int n, std::vector<int32_t>& winidx, std::vector<std::pair<int, int>>& se_w) const {
-        winidx.clear();
-        se_w.clear();
-        winidx.reserve((size_t) n);
-        const int win = muse_win > 0 ? muse_win : 32;
-        const int nwh = (gy + win - 1) / win, nww = (gx + win - 1) / win;
-        for (int wy = 0; wy < nwh; ++wy)
-            for (int wx = 0; wx < nww; ++wx) {
-                const int start = (int) winidx.size();
-                for (int py = wy * win; py < std::min(gy, (wy + 1) * win); ++py)
-                    for (int px = wx * win; px < std::min(gx, (wx + 1) * win); ++px) winidx.push_back(py * gx + px);
-                if ((int) winidx.size() > start) se_w.push_back({start, (int) winidx.size()});
-            }
-        return (int) winidx.size() == n;
-    }
-
-    // The layers and the rest of the tower once x holds the patch embeddings in window order (and idx is on the card).
-    bool run_muse_tail(int n, int gx, int gy, int pool, const TapFn& tap, std::vector<float>& out) {
-        const int p = pool > 0 ? pool : 1;
-        if (p > 1 && (gx % (2 * p) != 0 || gy % (2 * p) != 0)) {
-            fail("video patch grid is not divisible by the compression pool");
-            return false;
-        }
-        const int pn = n / (p * p), pgx = gx / p, pgy = gy / p;
-        const int m = pn / 4;
-        std::pair<int, int> se_full = {0, n};
-        std::vector<int32_t> winidx;
-        std::vector<std::pair<int, int>> se_w;
-        if (!muse_windows(gx, gy, n, winidx, se_w)) { fail("unexpected image grid"); return false; }
-        const basalt::core::OnDevice od(device);
-        StreamSyncOnFail guard{stream};
-        auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
-            if (!tap) return true;
-            CK(cudaStreamSynchronize(stream));
-            std::vector<float> hb(count);
-            if (!bf) CK(basalt::core::device_copy(hb.data(), dev, count * 4, cudaMemcpyDeviceToHost));
-            else {
-                std::vector<__nv_bfloat16> b(count);
-                CK(basalt::core::device_copy(b.data(), dev, count * 2, cudaMemcpyDeviceToHost));
-                for (size_t i = 0; i < count; ++i) hb[i] = __bfloat162float(b[i]);
-            }
-            tap(name, hb.data(), count);
-            return true;
-        };
-        const int C = std::min(n, 1024);
-        launch_muse_embed(x, pos, n, gx, gy, idx, muse_use_ij, stream);
-        launch_muse_rope(rope, n, gx, idx, stream);
-        if (!host_tap("embed", x, (size_t) n * ME, false)) return false;
-        launch_layernorm(x, mprew, mpreb, act, n, ME, eps, stream);
-        launch_bf16_to_f32(act, x, (size_t) n * ME, stream);
-        const float scale_log2 = (1.0f / sqrtf((float) MD)) * 1.4426950408889634f;
-        for (int l = 0; l < layers; ++l) {
-            const Layer& y = L[l];
-            for (int r0 = 0; r0 < n; r0 += C) {
-                const int c = std::min(C, n - r0);
-                launch_layernorm(x + (size_t) r0 * ME, y.ln1w, y.ln1b, act + (size_t) r0 * ME, c, ME, eps, stream);
-                if (!gemm_bf16(act + (size_t) r0 * ME, y.wqkv, g, c, 3 * ME, ME)) return false;
-                launch_muse_qkv(g, y.bqkv, rope, qh, kh, vh, n, r0, c, stream);
-            }
-            if (l < (int) muse_window.size() && muse_window[(size_t) l]) {
-                for (const auto& [a, b] : se_w) launch_muse_attention(qh, kh, vh, act, n, a, b, scale_log2, stream);
-            } else {
-                launch_muse_attention(qh, kh, vh, act, n, se_full.first, se_full.second, scale_log2, stream);
-            }
-            for (int r0 = 0; r0 < n; r0 += C) {
-                const int c = std::min(C, n - r0);
-                float* xr = x + (size_t) r0 * ME;
-                __nv_bfloat16* ar = act + (size_t) r0 * ME;
-                if (!gemm_bf16(ar, y.wo, g, c, ME, ME)) return false;
-                launch_bias_residual(xr, g, y.bo, c, ME, stream);
-                launch_layernorm(xr, y.ln2w, y.ln2b, ar, c, ME, eps, stream);
-                if (!gemm_bf16(ar, y.wup, g, c, F, ME)) return false;
-                launch_bias_gelu_erf(g, y.bup, aux, c, F, stream);
-                if (!gemm_bf16(aux, y.wdown, g, c, ME, F)) return false;
-                launch_bias_residual(xr, g, y.bdown, c, ME, stream);
-            }
-            if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * ME, false)) return false;
-        }
-        float* xr = (float*) d_patches;
-        launch_muse_scatter(x, xr, idx, n, ME, stream);
-        launch_layernorm(xr, postw, postb, act, n, ME, eps, stream);
-        if (!host_tap("post_ln", act, (size_t) n * ME, true)) return false;
-        const __nv_bfloat16* hidden = act;
-        if (p > 1) {
-            __nv_bfloat16* pooled = reinterpret_cast<__nv_bfloat16*>(x);
-            launch_muse_pool(act, pooled, gx, gy, p, pn, stream);
-            hidden = pooled;
-        }
-        for (int r0 = 0; r0 < m; r0 += C) {
-            const int c = std::min(C, m - r0);
-            launch_muse_pixel_shuffle(hidden, aux, pgx, pgy, r0, c, stream);
-            if (!gemm_bf16(aux, mfc1, g, c, 4096, 6144)) return false;
-            launch_gelu_erf(g, aux, (size_t) c * 4096, stream);
-            if (!gemm_bf16(aux, mfc2, g, c, 4096, 4096)) return false;
-            launch_gelu_erf(g, aux, (size_t) c * 4096, stream);
-            if (!gemm_bf16(aux, mproj, g, c, proj, 4096)) return false;
-            launch_muse_perception_norm(g, d_out + (size_t) r0 * proj, c, proj, muse_perception_eps, stream);
-        }
-        out.resize((size_t) m * proj);
-        CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
-        CK(cudaStreamSynchronize(stream));
-        CK(cudaGetLastError());
-        guard.ok = true;
-        if (tap) tap("out", out.data(), out.size());
-        return true;
-    }
-
-    bool run_muse(const Image& img, std::vector<float>& out, const TapFn& tap) {
-        if (!arena || nmax <= 0 || img.w <= 0 || img.h <= 0 || img.rgb.size() != (size_t) img.w * (size_t) img.h * 3) {
-            fail("image outside the sized range");
-            return false;
-        }
-        const int patch = muse_patch, gx = img.w / patch, gy = img.h / patch;
-        if (img.w % patch || img.h % patch || gx <= 0 || gy <= 0 || (gx & 1) || (gy & 1)) {
-            fail("image outside the sized range");
-            return false;
-        }
-        const int n = gx * gy;
-        if (n > nmax) { fail("image outside the sized range"); return false; }
-        std::vector<int32_t> winidx;
-        std::vector<std::pair<int, int>> se_w;
-        muse_windows(gx, gy, n, winidx, se_w);
-        const uint8_t* d_img = (const uint8_t*) d_patches;
-        CK(cudaMemcpyAsync(d_patches, img.rgb.data(), img.rgb.size(), cudaMemcpyHostToDevice, stream));
-        CK(cudaMemcpyAsync(idx, winidx.data(), winidx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        const int C = std::min(n, 1024);
-        for (int r0 = 0; r0 < n; r0 += C) {
-            const int c = std::min(C, n - r0);
-            launch_muse_patch_rows(d_img, img.w, gx, gy, patch, idx, aux, r0, c, stream);
-            if (!gemm_bf16(aux, wpatch16, x + (size_t) r0 * ME, c, ME, 2 * 3 * 14 * 14)) return false;
-        }
-        return run_muse_tail(n, gx, gy, 1, tap, out);
-    }
-
-    // One two-frame video group already cut into normalised float patch rows [n][1176] in raster order.
-    bool run_muse_patches(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap) {
-        if (!arena || nmax <= 0 || canvas.w <= 0 || canvas.h <= 0) { fail("image outside the sized range"); return false; }
-        const int patch = muse_patch, gx = canvas.w / patch, gy = canvas.h / patch;
-        if (canvas.w % patch || canvas.h % patch || gx <= 0 || gy <= 0 || (gx & 1) || (gy & 1)) {
-            fail("image outside the sized range");
-            return false;
-        }
-        const int n = gx * gy;
-        constexpr int MPV = 2 * 3 * 14 * 14;
-        const int pool = muse_video_pool > 0 ? muse_video_pool : 1;
-        if (n > nmax || patches.size() != (size_t) n * MPV || gx % (2 * pool) != 0 || gy % (2 * pool) != 0) {
-            fail(pool > 1 ? "video patch grid is not divisible by the compression pool" : "image outside the sized range");
-            return false;
-        }
-        std::vector<int32_t> winidx;
-        std::vector<std::pair<int, int>> se_w;
-        muse_windows(gx, gy, n, winidx, se_w);
-        const int C = std::min(n, 1024);
-        float* src = (float*) d_patches;
-        CK(cudaMemcpyAsync(d_patches, patches.data(), patches.size() * 4, cudaMemcpyHostToDevice, stream));
-        CK(cudaMemcpyAsync(idx, winidx.data(), winidx.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        for (int r0 = 0; r0 < n; r0 += C) {
-            const int c = std::min(C, n - r0);
-            launch_muse_patch_rows_f32(src, idx, aux, r0, c, stream);
-            if (!gemm_bf16(aux, wpatch16, x + (size_t) r0 * ME, c, ME, MPV)) return false;
-        }
-        return run_muse_tail(n, gx, gy, pool, tap, out);
-    }
+#include "encoder_muse_methods.inc"
 
     // The pooled tower on a picture of whole cells: its bytes go to the device, which cuts them into bf16 patch rows in pool
     // order; after the layers each cell's k * k rows (consecutive) become one.
