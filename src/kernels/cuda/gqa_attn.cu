@@ -285,6 +285,30 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
     check("gqa_prompt_attn_bf16");
 }
 
+namespace {
+template <int HD, bool Q8, int Pnw>
+void launch_prompt_f16(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                       int64_t pos0, int64_t T, float* out, KvFar far_kv, KvInt8 q8, int64_t window, int64_t cap,
+                       cudaStream_t st) {
+    static std::atomic<bool> raised[64];
+    const int dev = opt_in_device();
+    constexpr int smem = (int) sizeof(PromptSmem16T<HD, Pnw>);
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(prompt_f16_kernel<HD, Q8, Pnw>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
+            basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
+            std::exit(1);
+        }
+        raised[dev].store(true, std::memory_order_release);
+    }
+    const int pb = 16 * Pnw / (n_head / n_kv);
+    const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
+    prompt_f16_kernel<HD, Q8, Pnw><<<grid, Pnw * 32, (size_t) smem, st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
+                                                                          n_head, n_kv, pos0, T, out, far_kv, q8.cs, window,
+                                                                          cap, q8);
+    check("gqa_prompt_attn");
+}
+}  // namespace
+
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
                      KvFar far_kv, int head_dim, int64_t window, int64_t cap) {
@@ -298,22 +322,11 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
+    const int G = n_head / n_kv;
+    const bool wide = head_dim == 128 && G >= 8;
     if (q8_hd128) {
-        static std::atomic<bool> raised[64];
-        const int dev = opt_in_device();
-        constexpr int smem = (int) sizeof(PromptSmem16T<128>);
-        if (!raised[dev].load(std::memory_order_acquire)) {
-            if (cudaFuncSetAttribute(prompt_f16_kernel<128, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
-                basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
-                std::exit(1);
-            }
-            raised[dev].store(true, std::memory_order_release);
-        }
-        const int pb = PROWS / (n_head / n_kv);
-        const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-        prompt_f16_kernel<128, true><<<grid, PNW * 32, (size_t) smem, st>>>(q, nullptr, nullptr, n_head, n_kv, pos0, T, out,
-                                                                           far_kv, q8.cs, window, cap, q8);
-        check("gqa_prompt_attn");
+        if (wide) launch_prompt_f16<128, true, 16>(q, nullptr, nullptr, n_head, n_kv, pos0, T, out, far_kv, q8, window, cap, st);
+        else launch_prompt_f16<128, true, 6>(q, nullptr, nullptr, n_head, n_kv, pos0, T, out, far_kv, q8, window, cap, st);
         return;
     }
     if (q8.k8v5) {
@@ -324,25 +337,9 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
     } else if (head_dim == 128 || head_dim == 256) {
-        static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
-        const int dev = opt_in_device();
-        const int pb = PROWS / (n_head / n_kv);
-        const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-        const auto run = [&](auto hd_tag) {
-            constexpr int HD_ = decltype(hd_tag)::value;
-            constexpr int smem = (int) sizeof(PromptSmem16T<HD_>);
-            if (!raised[dev].load(std::memory_order_acquire)) {
-                if (cudaFuncSetAttribute(prompt_f16_kernel<HD_>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
-                    basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
-                    std::exit(1);
-                }
-                raised[dev].store(true, std::memory_order_release);
-            }
-            prompt_f16_kernel<HD_, false><<<grid, PNW * 32, (size_t) smem, st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
-                                                                            n_head, n_kv, pos0, T, out, far_kv, q8.cs, window, cap);
-        };
-        if (head_dim == 128) run(std::integral_constant<int, 128>{});
-        else run(std::integral_constant<int, 256>{});
+        if (head_dim == 128 && wide) launch_prompt_f16<128, false, 16>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, far_kv, q8, window, cap, st);
+        else if (head_dim == 128) launch_prompt_f16<128, false, 6>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, far_kv, q8, window, cap, st);
+        else launch_prompt_f16<256, false, 6>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, far_kv, q8, window, cap, st);
     }
     check("gqa_prompt_attn");
 }

@@ -103,6 +103,18 @@ shuffle. The live server with `--vision dynamic` answers image requests (a 64 x 
 red, green, blue, yellow top-left to bottom-right) and video requests. `tests/vision/video_test` checks the Muse
 sampling, 28-pixel ratio frame sizing, temporal-outer raster patch layout and first-frame timestamps.
 
+## Performance
+
+On the RTX 5090 (NVFP4 pack, hybrid KV, one session):
+- Prompt read of 16,383 tokens: 1,256 ms before the prompt-path tuning, 1,150 ms after (-8.4%, 13.0 -> 14.2k
+  tok/s). The chunk path now sends the full attention layers through the BF16 NVFP4 products, keeps the 128-wide
+  full-attention prompt kernel on a 16-position query tile (G >= 8), writes the post-norm products as BF16, and
+  fuses each post-norm with its residual add (bitwise equal to the separate kernels).
+- Decode verify window of 16 rows: 13.15 ms before, 12.91 ms after (-1.8%); the attention gate on its own projection
+  and its BF16 activation pack are one kernel (bitwise equal). The rest of decode is weight-bandwidth bound: the target
+  reads ~15.6 GB of weights per window and the DFlash-2 drafter ~2.2 GB; both already run near the card's streaming rate
+  with PDL overlap between layers. Drafting stays ~1.96 ms per block.
+
 ## Reference
 
 `tools/muse_glimmer_reference.py` is the NumPy (CPU, float32) forward of the text model, from the pack or from the

@@ -107,6 +107,24 @@ __global__ void attn_gate_sep_kernel(const float* __restrict__ attn, const float
     out[i] = attn[i] / (1.0f + expf(-gate[i]));
 }
 
+// attn_gate_sep's rows packed as BF16 rows for a window gemm (the same bits as gate then wgemm::pack): one kernel.
+__global__ void __launch_bounds__(256) attn_gate_sep_pack_kernel(const float* __restrict__ attn, const float* __restrict__ gate,
+                                                                 uint2* __restrict__ out, int64_t n4) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 a = reinterpret_cast<const float4*>(attn)[i];
+    const float4 g = reinterpret_cast<const float4*>(gate)[i];
+    const float v0 = a.x / (1.0f + expf(-g.x)), v1 = a.y / (1.0f + expf(-g.y));
+    const float v2 = a.z / (1.0f + expf(-g.z)), v3 = a.w / (1.0f + expf(-g.w));
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(v0, v1), hi = __floats2bfloat162_rn(v2, v3);
+    uint2 r;
+    r.x = *reinterpret_cast<const unsigned*>(&lo);
+    r.y = *reinterpret_cast<const unsigned*>(&hi);
+    out[i] = r;
+}
+
 // attn_gate_sep's rows rounded to BF16 (out16 [T][cols]) with each row's largest |value| as stored (rowmax[T]); `gate`
 // holds BF16 rows (an NVFP4 product's bf16 output). One block a row.
 __global__ void __launch_bounds__(256) attn_gate_sep_bf16_kernel(const float* __restrict__ attn,

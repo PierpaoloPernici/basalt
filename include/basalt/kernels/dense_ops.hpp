@@ -24,6 +24,14 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
 /// rms_norm_rows of BF16 rows (FP32 math and output).
 void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream);
+/// out[r] = bf16(float(out[r]) + rms_norm_rows_bf16(x[r], w, eps)): a BF16 post-norm's norm and residual add in one
+/// kernel (same bits as the two kernels with no scale).
+void rms_norm_rows_add_bf16(const uint16_t* x, const float* w, float eps, uint16_t* out, int64_t rows, int64_t cols,
+                            void* stream);
+/// out[r] = bf16(float(out[r]) + rms_norm_rows(x[r], w, eps)) for FP32 product rows: one kernel, the same bits as the two.
+void rms_norm_rows_add_f32(const float* x, const float* w, float eps, uint16_t* out, int64_t rows, int64_t cols,
+                           void* stream);
+
 /// y[i] *= scale  (n values).
 void scale_values(float* y, const float* scale, int64_t n, void* stream);
 /// h[i] = silu(g[i] * sg) * (u[i] * su)  (n values; g, u and h may each have their own row stride: rows x width).
@@ -113,6 +121,9 @@ void attn_gate_e4m3(const uint16_t* attn, const uint16_t* q_full, int64_t T, int
                     void* stream);
 /// The attention gate on its own projection: out[i] = attn[i] * sigmoid(gate[i]) (n values, float).
 void attn_gate_sep(const float* attn, const float* gate, float* out, int64_t n, void* stream);
+/// attn_gate_sep's values packed as BF16 rows for a window gemm (the same bits as attn_gate_sep then wgemm::pack).
+void attn_gate_sep_pack(const float* attn, const float* gate, uint16_t* out, int64_t n, void* stream);
+
 /// attn_gate_sep's rows rounded to BF16 (out [rows][cols], gate BF16 rows [rows][cols]) and each row's largest |value| as
 /// stored (rowmax[rows], for prefill::fp4_dense::quantize_amax).
 void attn_gate_sep_bf16(const float* attn, const uint16_t* gate, int64_t rows, int64_t cols, uint16_t* out, float* rowmax,

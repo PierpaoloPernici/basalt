@@ -368,6 +368,69 @@ int main() {
         cudaFree(dab); cudaFree(dg16); cudaFree(do16); cudaFree(drm);
     }
     {
+        // gate+pack and the fused post-norm/residual kernels are bitwise the component kernels
+        const int64_t n = NH * HD * 3, rows = 3, cols = NH * HD;
+        std::vector<float> a((size_t) n), g((size_t) n);
+        for (auto& x : a) x = nd(rng);
+        for (auto& x : g) x = nd(rng);
+        float *da = dev<float>(a.size()), *dg = dev<float>(g.size()), *ds = dev<float>(a.size());
+        uint16_t* dp = dev<uint16_t>(a.size());
+        up(da, a); up(dg, g);
+        attn_gate_sep(da, dg, ds, n, nullptr);
+        attn_gate_sep_pack(da, dg, dp, n, nullptr);
+        ck(cudaDeviceSynchronize(), "sync");
+        std::vector<float> fs((size_t) n);
+        std::vector<uint16_t> pb((size_t) n);
+        down(ds, fs); down(dp, pb);
+        bool exact = true;
+        int64_t bad = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const uint16_t wb = f32_to_bf16_bits(fs[(size_t) i]);
+            const bool same = wb == pb[(size_t) i];
+            exact = exact && same;
+            bad += !same;
+        }
+        std::printf("muse_glimmer gate_sep_pack: bits %s -> %s\n", exact ? "same" : "DIFFER", exact ? "ok" : "FAILED");
+        if (!exact) {
+            std::printf("  differing values: %lld of %lld\n", (long long) bad, (long long) n);
+            ++fails;
+        }
+        cudaFree(da); cudaFree(dg); cudaFree(ds); cudaFree(dp);
+
+        // fused post-norm + residual add: FP32 product rows and BF16 product rows
+        const int64_t m = 3, K = 512;
+        std::vector<float> xf((size_t) m * K), wv((size_t) K);
+        std::vector<uint16_t> prev((size_t) m * K), xb((size_t) m * K);
+        for (auto& v : xf) v = nd(rng);
+        for (auto& v : wv) v = std::fabs(nd(rng)) + 0.1f;
+        for (auto& v : prev) v = f32_to_bf16_bits(nd(rng));
+        for (auto& v : xb) v = f32_to_bf16_bits(nd(rng));
+        float *dxf = dev<float>(xf.size()), *dw = dev<float>(wv.size()), *dtmp = dev<float>(xf.size());
+        uint16_t *dprev = dev<uint16_t>(prev.size()), *dprev2 = dev<uint16_t>(prev.size()), *dxb = dev<uint16_t>(xb.size());
+        up(dxf, xf); up(dw, wv); up(dprev, prev); up(dprev2, prev); up(dxb, xb);
+        rms_norm_rows(dxf, dw, dtmp, m, K, 1e-5f, nullptr);
+        add_scaled(dprev, dtmp, nullptr, m * K, nullptr);
+        rms_norm_rows_add_f32(dxf, dw, 1e-5f, dprev2, m, K, nullptr);
+        rms_norm_rows(dxb, dw, dtmp, m, K, 1e-5f, nullptr);
+        ck(cudaDeviceSynchronize(), "sync");
+        std::vector<uint16_t> want32((size_t) m * K), got32((size_t) m * K);
+        down(dprev, want32); down(dprev2, got32);
+        const bool f32same = std::memcmp(want32.data(), got32.data(), want32.size() * 2) == 0;
+        std::printf("muse_glimmer rms_norm_add_f32: bits %s -> %s\n", f32same ? "same" : "DIFFER", f32same ? "ok" : "FAILED");
+        if (!f32same) ++fails;
+        // BF16 product rows: reset the residual copies and compare
+        up(dprev, prev); up(dprev2, prev);
+        rms_norm_rows(dxb, dw, dtmp, m, K, 1e-5f, nullptr);
+        add_scaled(dprev, dtmp, nullptr, m * K, nullptr);
+        rms_norm_rows_add_bf16(dxb, dw, 1e-5f, dprev2, m, K, nullptr);
+        ck(cudaDeviceSynchronize(), "sync");
+        down(dprev, want32); down(dprev2, got32);
+        const bool bf16same = std::memcmp(want32.data(), got32.data(), want32.size() * 2) == 0;
+        std::printf("muse_glimmer rms_norm_add_bf16: bits %s -> %s\n", bf16same ? "same" : "DIFFER", bf16same ? "ok" : "FAILED");
+        if (!bf16same) ++fails;
+        cudaFree(dxf); cudaFree(dw); cudaFree(dtmp); cudaFree(dprev); cudaFree(dprev2); cudaFree(dxb);
+    }
+    {
         std::vector<float> y = {1.f, -2.f, 30.f, -31.f};
         const float mult = 0.1961161345f, cap = 20.0f;
         float* dy = dev<float>(y.size());

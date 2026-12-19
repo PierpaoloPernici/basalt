@@ -279,7 +279,10 @@ static inline void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s,
     WindowScratch& b = m.ws;
     const int64_t AQ = (int64_t) g.n_head * g.head_dim;
     const void* yq;
-    if (L.attn_gate.type >= 0) {   // the gate on its own projection (FP32 rows in b.ag): gate the attention output here
+    if (L.attn_gate.type >= 0 && on_wg(L.o.type)) {   // gate on its own projection and packed for the output product
+        kernels::attn_gate_sep_pack(b.ao, b.ag, reinterpret_cast<uint16_t*>(b.xq), (int64_t) T * AQ, s);
+        yq = b.xq;
+    } else if (L.attn_gate.type >= 0) {
         kernels::attn_gate_sep(b.ao, b.ag, b.ao, (int64_t) T * AQ, s);
         yq = wact(m, b.ao, L.o.type, AQ, T, s);
     } else if (on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
@@ -547,8 +550,7 @@ static inline void chunk_postnorm_residual(Model& m, const Linear& l, const floa
                                            int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
     chunk_prod_f32(m, l, a, cols, b.tmp, T, s);
-    kernels::rms_norm_rows(b.tmp, post_norm, b.xn, T, l.rows, m.g.post_eps ? m.g.post_eps : m.g.eps, s);
-    kernels::add_scaled(residual(b), b.xn, nullptr, (int64_t) T * l.rows, s);
+    kernels::rms_norm_rows_add_f32(b.tmp, post_norm, m.g.post_eps ? m.g.post_eps : m.g.eps, residual(b), T, l.rows, s);
 }
 
 // K/V streaming, a prompt chunk: an attention layer reads its far cells from the model's VRAM stage instead of host
@@ -612,7 +614,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
     const bool sep_nvfp4 = !fused_gate && L.attn_gate.type == kTypeNvfp4Planes;
     const bool f8 = fused_gate && all_f8({&L.q, &L.k, &L.v, &L.o});
     const bool nvfp4 = all_nvfp4({&L.q, &L.k, &L.v, &L.o}) && (fused_gate || sep_nvfp4);
-    if ((f8 || nvfp4) && (!q8.k || fused_gate)) {
+    if ((f8 || nvfp4) && (!q8.k || fused_gate || (sep_nvfp4 && HD == 128))) {
         // the norm in the quantizer, the q, k and v products BF16 out (F8: one product), the gate's rows straight to E4M3 for
         // an F8 o, else to BF16 rows with each row's amax, read once by o's FP4 quantizer
         const auto product = [&](const Linear& l, float* dst) {
@@ -688,9 +690,8 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
             return;
         }
         prefill::fp4_dense::quantize_amax(bf(b.ag), b.hmax, T, AQ, AQ, b.a4, b.gs, s);
-        prefill::fp4_dense::product(L.o.w, L.o.scale, L.o.rows, AQ, b.a4, b.gs, T, b.tmp, H, false, s);
-        kernels::rms_norm_rows(b.tmp, L.post_attn_norm, b.xn, T, H, g.post_eps ? g.post_eps : g.eps, s);
-        kernels::add_scaled(residual(b), b.xn, nullptr, (int64_t) T * H, s);
+        prefill::fp4_dense::product_bf16(L.o.w, L.o.scale, L.o.rows, AQ, b.a4, b.gs, T, bf(b.tmp), H, s);
+        kernels::rms_norm_rows_add_bf16(bf(b.tmp), L.post_attn_norm, g.post_eps ? g.post_eps : g.eps, residual(b), T, H, s);
         return;
     }
     kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
@@ -725,8 +726,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
     else kernels::attn_gate_sep(b.ao, b.ag, b.ag, (int64_t) T * AQ, s);
     if (L.post_attn_norm) {
         chunk_prod_f32(m, L.o, b.ag, AQ, b.tmp, T, s);
-        kernels::rms_norm_rows(b.tmp, L.post_attn_norm, b.xn, T, H, g.post_eps ? g.post_eps : g.eps, s);
-        kernels::add_scaled(residual(b), b.xn, nullptr, (int64_t) T * H, s);
+        kernels::rms_norm_rows_add_f32(b.tmp, L.post_attn_norm, g.post_eps ? g.post_eps : g.eps, residual(b), T, H, s);
     } else {
         chunk_residual(m, L.o, b.ag, AQ, T, s);
     }
@@ -806,9 +806,8 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
             prefill::fp4_dense::product_add_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, residual(b), H, s);
             return;
         }
-        prefill::fp4_dense::product(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, b.tmp, H, false, s);
-        kernels::rms_norm_rows(b.tmp, L.post_ffw_norm, b.xn, T, H, g.post_eps ? g.post_eps : g.eps, s);
-        kernels::add_scaled(residual(b), b.xn, nullptr, (int64_t) T * H, s);
+        prefill::fp4_dense::product_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, bf(b.tmp), H, s);
+        kernels::rms_norm_rows_add_bf16(bf(b.tmp), L.post_ffw_norm, g.post_eps ? g.post_eps : g.eps, residual(b), T, H, s);
         return;
     }
     if (all_f8({&L.gate, &L.up, &L.down})) {

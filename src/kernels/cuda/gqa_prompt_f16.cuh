@@ -23,10 +23,10 @@ namespace {
 // fp16, added to the fp32 output.  Online softmax in fp32.
 constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
 
-template <int HD>
+template <int HD, int Pnw = PNW>
 struct PromptSmem16T {
     static constexpr int LDH = HD + 8;    // padded fp16 row (halves)
-    __half q[PROWS][LDH];
+    __half q[16 * Pnw][LDH];
     __half k[PBN][LDH];
     __half v[PBN][LDH];
 };
@@ -37,14 +37,15 @@ struct PromptScaleLog2 {
     static constexpr float value = HD == 256 ? kScaleLog2 : 0.08838834764831845f * 1.4426950408889634f;
 };
 
-template <int HD, bool Q8 = false>
-__global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
+template <int HD, bool Q8 = false, int Pnw = PNW>
+__global__ void __launch_bounds__(Pnw * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
                                                               int64_t cs, int64_t window, int64_t cap, KvInt8 q8 = {}) {
+    constexpr int PROWS = 16 * Pnw;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     constexpr float kScale = PromptScaleLog2<HD>::value;
-    PromptSmem16T<HD>& sm = *reinterpret_cast<PromptSmem16T<HD>*>(smem_raw);
+    PromptSmem16T<HD, Pnw>& sm = *reinterpret_cast<PromptSmem16T<HD, Pnw>*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int G = n_head / n_kv, PB = PROWS / G;   // query heads per KV head, positions per tile
     const int kvh = blockIdx.y;
@@ -59,7 +60,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
     const int64_t pos_a = q0 + ra / G, pos_b = q0 + rb / G;
     const int head_a = kvh * G + ra % G, head_b = kvh * G + rb % G;
 
-    for (int i = tid; i < PROWS * HD / 4; i += PNW * 32) {
+    for (int i = tid; i < PROWS * HD / 4; i += Pnw * 32) {
         const int r = i / (HD / 4), c = (i % (HD / 4)) * 4;
         const int64_t pos = q0 + r / G;
         const int head = kvh * G + r % G;
@@ -78,7 +79,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
     for (int ti = 0; ti < n_tiles; ++ti) {
         const int64_t c0 = lo_pos + (int64_t) ti * PBN;
         __syncthreads();   // the previous tile is consumed (and the query tile is written)
-        for (int i = tid; i < PBN * HD / 8; i += PNW * 32) {
+        for (int i = tid; i < PBN * HD / 8; i += Pnw * 32) {
             const int r = i / (HD / 8), c = (i % (HD / 8)) * 8;
             const int64_t pp = c0 + r;
             const bool ok = pp < hi_pos;

@@ -52,6 +52,20 @@ void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, 
                                                                                   cols, eps);
     check("rms_norm_rows");
 }
+void rms_norm_rows_add_f32(const float* x, const float* w, float eps, uint16_t* out, int64_t rows, int64_t cols,
+                           void* stream) {
+    if (rows <= 0) return;
+    rms_norm_add_f32_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(x, w, eps,
+                                                                               reinterpret_cast<__nv_bfloat16*>(out), cols);
+    check("rms_norm_rows_add_f32");
+}
+void rms_norm_rows_add_bf16(const uint16_t* x, const float* w, float eps, uint16_t* out, int64_t rows, int64_t cols,
+                            void* stream) {
+    if (rows <= 0) return;
+    rms_norm_add_bf16_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(x), w, eps, reinterpret_cast<__nv_bfloat16*>(out), cols);
+    check("rms_norm_rows_add_bf16");
+}
 void add_scaled(uint16_t* x, const float* y, const float* scale, int64_t n, void* stream) {
     if (n <= 0) return;
     launch_pdl(add_scaled_bf16_kernel, blocks_for(n), dim3(256), 0, (cudaStream_t) stream, reinterpret_cast<__nv_bfloat16*>(x), y,
@@ -233,6 +247,13 @@ void attn_gate_sep(const float* attn, const float* gate, float* out, int64_t n, 
     if (n <= 0) return;
     attn_gate_sep_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, gate, out, n);
     check("attn_gate_sep");
+}
+void attn_gate_sep_pack(const float* attn, const float* gate, uint16_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const int64_t n4 = n / 4;
+    launch_pdl(attn_gate_sep_pack_kernel, dim3((unsigned) ((n4 + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, attn, gate,
+               reinterpret_cast<uint2*>(out), n4);
+    check("attn_gate_sep_pack");
 }
 void attn_gate_sep_bf16(const float* attn, const uint16_t* gate, int64_t rows, int64_t cols, uint16_t* out, float* rowmax,
                         void* stream) {

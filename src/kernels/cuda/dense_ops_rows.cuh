@@ -49,6 +49,38 @@ __global__ void rms_norm_rows_bf16_kernel(const __nv_bfloat16* __restrict__ x, c
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
         yr[c] = w ? __bfloat162float(xr[c]) * inv * w[c] : __bfloat162float(xr[c]) * inv;
 }
+// out = bf16(float(out) + rms_norm_rows(x, w, eps)) for FP32 product rows: the same bits as the two kernels, one launch.
+__global__ void rms_norm_add_f32_kernel(const float* __restrict__ x, const float* __restrict__ w, float eps,
+                                        __nv_bfloat16* __restrict__ out, int64_t cols) {
+    __shared__ float red[32];
+    const float* xr = x + (int64_t) blockIdx.x * cols;
+    __nv_bfloat16* yr = out + (int64_t) blockIdx.x * cols;
+    float ss = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) ss = fmaf(xr[c], xr[c], ss);
+    const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = w ? xr[c] * inv * w[c] : xr[c] * inv;
+        yr[c] = __float2bfloat16_rn(__bfloat162float(yr[c]) + v);
+    }
+}
+// out = bf16(float(out) + rms_norm_rows_bf16(x, w, eps)): one kernel for a BF16 post-norm's norm and residual add (the
+// same arithmetic and reduction order as rms_norm_rows_bf16 followed by add_scaled_bf16 with no scale).
+__global__ void rms_norm_add_bf16_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ w, float eps,
+                                         __nv_bfloat16* __restrict__ out, int64_t cols) {
+    __shared__ float red[32];
+    const __nv_bfloat16* xr = x + (int64_t) blockIdx.x * cols;
+    __nv_bfloat16* yr = out + (int64_t) blockIdx.x * cols;
+    float ss = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = __bfloat162float(xr[c]);
+        ss = fmaf(v, v, ss);
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = __bfloat162float(xr[c]) * inv * w[c];
+        yr[c] = __float2bfloat16_rn(__bfloat162float(yr[c]) + v);
+    }
+}
 __global__ void add_scaled_bf16_kernel(__nv_bfloat16* x, const float* y, const float* __restrict__ scale, int64_t n) {
     pdl_launch_dependents();
     pdl_wait();
