@@ -42,31 +42,32 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.gdn = st.gdn_first = st.arena.take<float>(ng * st.gdn_floats);
         st.gdn_alt = alt ? st.arena.take<float>(ng * st.gdn_floats) : nullptr;
     }
-    const size_t cells = (size_t) m.o.max_context * g.n_kv * g.head_dim;
-    // with K/V streaming each layer keeps its first `near` cells here and the rest in page-locked host memory
-    const int64_t near_cells = resident_cells(m.o.max_context, m.o.kv_resident);
-    const size_t n_near = (size_t) near_cells * g.n_kv * g.head_dim, n_far = cells - n_near;
+    // with K/V streaming each full-attention layer keeps its first `near` cells here and the rest in page-locked host
+    // memory; the sliding-window layers keep their rings on the card
+    auto layer_window = [&](int il) { return il < (int) g.windows.size() ? g.windows[(size_t) il] : 0; };
     auto attn_fmt = [&](int il) { return kv_format_for_layer(g, il, m.o.kv_format()); };
     const uint64_t kv_row_marker = (uint64_t) g.n_kv * g.head_dim;
     uint8_t* host = nullptr;
-    if (n_far > 0 && m.n_attn > 0) {
+    {
         uint64_t hb = 0;
         for (int il = m.lb; il < m.le; ++il)
-            if (g.kinds[(size_t) il] == Mixer::Attention)
-                hb += (uint64_t) (m.o.max_context - near_cells) * kv_cell_bytes(g, attn_fmt(il));
-        if (cudaHostAlloc(&st.far_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            if (g.kinds[(size_t) il] == Mixer::Attention &&
+                kv_layer_streamed(m.o.max_context, layer_window(il), m.o.kv_resident))
+                hb += (uint64_t) (m.o.max_context - resident_cells(m.o.max_context, m.o.kv_resident)) *
+                      kv_cell_bytes(g, attn_fmt(il));
+        if (hb > 0 && cudaHostAlloc(&st.far_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             cudaGetLastError();
             st.far_host = nullptr;
             err = m.o.arch + ": out of page-locked memory for the streamed K/V (" + std::to_string((unsigned long long) (hb >> 20)) +
                   " MiB); raise --kv-resident or lower --max-context or --max-running";
             return false;
         }
-        host = (uint8_t*) st.far_host;
+        if (hb > 0) host = (uint8_t*) st.far_host;
     }
-    // the far cells of one layer, carved from the host block (device-mapped: the same address on the card)
-    const auto far_view = [&](kernels::KvFar& f, int fmt) {
-        f.at = near_cells;
-        const size_t far_cells = (size_t) (m.o.max_context - near_cells);
+    // the far cells of one streamed layer, carved from the host block (device-mapped: the same address on the card)
+    const auto far_view = [&](kernels::KvFar& f, int fmt, int64_t near) {
+        f.at = near;
+        const size_t far_cells = (size_t) (m.o.max_context - near);
         const size_t vals = kv_row_marker;
         if (fmt != 0) {
             f.q8.fp4 = fmt == 2;
@@ -113,10 +114,11 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         if (g.kinds[(size_t) il] == Mixer::Attention) attn_ils.push_back(il);
     for (int i = 0; i < m.n_attn; ++i) {
         const int il = attn_ils[(size_t) i];
-        const int window = il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
+        const int window = layer_window(il);
         const int fmt = attn_fmt(il);
-        const int64_t cap = kv_layer_cap(m.o.max_context, window, m.o.kv_format(), m.o.kv_resident);
-        const bool ring_layer = pooled && ring_cs != 0 && window > 0 && cap < m.o.max_context;
+        const int64_t near = kv_layer_dev_cells(m.o.max_context, window, m.o.kv_resident);
+        const bool streamed = kv_layer_streamed(m.o.max_context, window, m.o.kv_resident);
+        const bool ring_layer = pooled && ring_cs != 0 && window > 0 && near < m.o.max_context;
         auto take = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
             if (!pooled) return st.arena.take_bytes((size_t) (per_cell * n_cells));
             if (ring_layer) return ring_at[ring_next++];
@@ -124,19 +126,19 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         };
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
-        if (n_far > 0) far_view(st.far_kv.back(), fmt);
+        if (streamed) far_view(st.far_kv.back(), fmt, near);
         if (fmt != 0) {
             const bool f4 = fmt == 2, k5 = fmt == 3;
             q8.fp4 = f4;
             q8.k8v5 = k5;
             if (k5) {
-                q8.k = (int8_t*) take(kernels::kv8_key_bytes(kv_row), (uint64_t) near_cells);
-                q8.v = (int8_t*) take(kernels::kv8_value_bytes(kv_row), (uint64_t) near_cells);
+                q8.k = (int8_t*) take(kernels::kv8_key_bytes(kv_row), (uint64_t) near);
+                q8.v = (int8_t*) take(kernels::kv8_value_bytes(kv_row), (uint64_t) near);
             } else {
-                q8.k = (int8_t*) take(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.v = (int8_t*) take(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.ks = (uint16_t*) take(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.vs = (uint16_t*) take(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.k = (int8_t*) take(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near);
+                q8.v = (int8_t*) take(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near);
+                q8.ks = (uint16_t*) take(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near);
+                q8.vs = (uint16_t*) take(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near);
             }
             st.kc.push_back(nullptr);
             st.vc.push_back(nullptr);
@@ -146,9 +148,8 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             }
             q8.cs = pooled ? full_cs : 0;
         } else {
-            const uint64_t dev_cells = m.o.kv_resident > 0 ? (uint64_t) near_cells : (uint64_t) cap;
-            st.kc.push_back((uint16_t*) take(kv_row * 2, dev_cells));
-            st.vc.push_back((uint16_t*) take(kv_row * 2, dev_cells));
+            st.kc.push_back((uint16_t*) take(kv_row * 2, (uint64_t) near));
+            st.vc.push_back((uint16_t*) take(kv_row * 2, (uint64_t) near));
             q8.cs = pooled ? (ring_layer ? ring_cs : full_cs) : 0;
         }
         st.kq.push_back(q8);

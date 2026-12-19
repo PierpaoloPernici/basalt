@@ -68,6 +68,57 @@ bool restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, int64_t 
     if (!core::running_copy_in(rs, bytes.data(), err)) return false;
     return s.running_restored(pos, bytes.data()).ok();
 }
+std::vector<int32_t> run_long(const model::ModelAdapter& a, const std::string& pack, const std::string& kv,
+                               int64_t kv_resident) {
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = 4096;
+    req.sessions = 1;
+    req.kv = kv;
+    req.kv_resident = kv_resident;
+    req.draft = false;
+    req.spec = 0;
+    model::Started started;
+    if (const model::Result e = a.start(req, started); !e.ok()) {
+        std::fprintf(stderr, "start (%s, resident %lld): %s\n", kv.c_str(), (long long) kv_resident, e.message.c_str());
+        std::exit(1);
+    }
+    std::unique_ptr<model::ModelSession>& s = started.sessions.front();
+    if (const model::Result e = s->prepare(); !e.ok()) {
+        std::fprintf(stderr, "session: %s\n", e.message.c_str());
+        std::exit(1);
+    }
+    const int n = 1200;   // longer than the 512 resident cells: the rest streams from page-locked host memory
+    std::vector<int32_t> prompt((size_t) n);
+    for (int i = 0; i < n; ++i) prompt[(size_t) i] = 1000 + (int32_t) ((i * 7919) % 100000);
+    model::PrefillRequest p;
+    p.tokens = prompt.data();
+    p.n_tokens = n - 1;
+    p.total_tokens = n - 1;
+    if (const model::Result e = s->prefill_chunk(p); !e.ok()) {
+        std::fprintf(stderr, "prefill: %s\n", e.message.c_str());
+        std::exit(1);
+    }
+    const std::vector<int32_t> lead = greedy(*s, prompt.back(), n - 1, 6);
+    const int64_t at = n - 1 + 6;
+    const std::vector<uint8_t> state = save(*s, at);
+    const std::vector<int32_t> first = greedy(*s, lead.back(), at, 12);
+    if (kv_resident > 0) {
+        if (!restore(*s, state, at)) {
+            std::fprintf(stderr, "restore failed (%s, resident %lld)\n", kv.c_str(), (long long) kv_resident);
+            std::exit(1);
+        }
+        if (save(*s, at) != state) {
+            std::fprintf(stderr, "restored streamed state differs (%s)\n", kv.c_str());
+            std::exit(1);
+        }
+        if (greedy(*s, lead.back(), at, 12) != first) {
+            std::fprintf(stderr, "restored streamed tokens differ (%s)\n", kv.c_str());
+            std::exit(1);
+        }
+    }
+    return first;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -165,6 +216,17 @@ int main(int argc, char** argv) {
     check(nd == 0, "near the context end (12 positions of room) the drafter falls back to plain decode");
     const std::vector<int32_t> last = greedy(*s, prompt[0], 8180, 4);
     check(last.size() == 4 && last[0] >= 0, "the last positions still decode under --kv nvfp4 with the drafter loaded");
+    // release the wrapped model before the streaming case starts its own
+    s.reset();
+    started.sessions.clear();
+    started.model.reset();
+    // --kv-resident: full layers stream cells past the resident count from page-locked host memory (the sliding rings
+    // stay on the card); the same greedy tokens as all-resident, and the streamed state survives save/restore.
+    for (const char* kv : {"int8", "nvfp4"}) {
+        const std::vector<int32_t> resident = run_long(*a, pack, kv, 0);
+        const std::vector<int32_t> streamed = run_long(*a, pack, kv, 512);
+        check(resident == streamed, std::string("--kv-resident 512 --kv ") + kv + " gives the resident greedy tokens");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

@@ -210,13 +210,36 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
 }
 
 int64_t kv_layer_cap(int64_t max_context, int window, int kv, int64_t kv_resident) {
-    if (window <= 0 || kv_resident != 0) return max_context;
+    (void) kv;
+    (void) kv_resident;
+    if (window <= 0) return max_context;
     return std::min<int64_t>(max_context, (int64_t) window + kChunk);
+}
+
+bool kv_layer_streamed(int64_t max_context, int window, int64_t kv_resident) {
+    return window <= 0 && kv_resident > 0 && kv_resident < max_context;
+}
+
+int64_t kv_layer_dev_cells(int64_t max_context, int window, int64_t kv_resident) {
+    const int64_t cap = kv_layer_cap(max_context, window, 0, kv_resident);
+    return kv_layer_streamed(max_context, window, kv_resident) ? resident_cells(max_context, kv_resident) : cap;
+}
+
+static bool any_streamed_layers(const Geometry& g, int64_t max_context, int64_t kv_resident) {
+    if (kv_resident <= 0 || kv_resident >= max_context) return false;
+    for (int il = 0; il < g.n_layers; ++il)
+        if (g.kinds[(size_t) il] == Mixer::Attention &&
+            kv_layer_streamed(max_context, il < (int) g.windows.size() ? g.windows[(size_t) il] : 0, kv_resident))
+            return true;
+    return false;
 }
 uint64_t kv_cell_bytes(const Geometry& g, int kv) { return cell_bytes(g, kv); }
 
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
-    const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
+    const uint64_t kept = (uint64_t) resident_cells(max_context, kv_resident);
+    const uint64_t stage = any_streamed_layers(g, max_context, kv_resident)
+                               ? (uint64_t) (max_context - (int64_t) kept) * cell_bytes(g, kv)
+                               : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 && g.head_dim == 256 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
     return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
 }
@@ -225,9 +248,12 @@ uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int6
     const int64_t kept = resident_cells(max_context, kv_resident);
     if (kept >= max_context) return 0;
     uint64_t n = 0;
-    for (int il = 0; il < g.n_layers; ++il)
-        if (g.kinds[(size_t) il] == Mixer::Attention)
-            n += (uint64_t) (max_context - kept) * cell_bytes(g, kv_format_for_layer(g, il, kv));
+    for (int il = 0; il < g.n_layers; ++il) {
+        if (g.kinds[(size_t) il] != Mixer::Attention) continue;
+        const int window = il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
+        if (!kv_layer_streamed(max_context, window, kv_resident)) continue;
+        n += (uint64_t) (max_context - kept) * cell_bytes(g, kv_format_for_layer(g, il, kv));
+    }
     return n;
 }
 
@@ -238,8 +264,7 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
     }
     const int window = il < (int) g.windows.size() ? g.windows[(size_t) il] : 0;
     const int fmt = kv_format_for_window(window, kv);
-    const int64_t cap = kv_layer_cap(max_context, window, kv, kv_resident);
-    const int64_t cells = resident_cells(cap, kv_resident);
+    const int64_t cells = kv_layer_dev_cells(max_context, window, kv_resident);
     return (uint64_t) cells * cell_bytes(g, fmt) + 4 * 256;
 }
 
@@ -517,7 +542,7 @@ uint64_t position_bytes(const Geometry& g, const Options& o) {
     return bytes;
 }
 
-uint64_t pool_spare_bytes(const Options& o) { return o.vision ? (3ull << 29) : (1ull << 30); }
+uint64_t pool_spare_bytes(const Options& o) { return o.vision && !o.vision_external ? (3ull << 29) : (1ull << 30); }
 
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd) {
     const int rows = window_rows(o.sessions);
@@ -525,9 +550,10 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
     const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
     uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g));
     if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
-    if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
+    if (const int64_t kept = resident_cells(o.max_context, o.kv_resident);
+        kept < o.max_context && any_streamed_layers(g, o.max_context, o.kv_resident))
         b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
-    if (o.kv_fp4 && g.attn_layers() > 0) b += one((uint64_t) o.max_context * cell_bytes(g, 1));
+    if (o.kv_fp4 && g.head_dim == 256 && g.attn_layers() > 0) b += one((uint64_t) o.max_context * cell_bytes(g, 1));
     return b;
 }
 
@@ -672,8 +698,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     // the adapter refuses these at its flags; a caller of this stack that skips them gets the reason here, not cells
     // misread: the write's Hadamard transform and kv4_to_int8 take a head as one transform's width, the format lives in
     // the int8 buffers, and streamed cells are only ever read as int8
-    if (o.kv_fp4 && ((g.head_dim != 128 && g.head_dim != 256) || !o.kv_int8 || o.kv_resident > 0)) {
-        err = o.arch + ": --kv nvfp4 needs 128- or 256-wide heads, the int8 buffers (kv_int8) and every cell on the card (no --kv-resident)";
+    if (o.kv_fp4 && ((g.head_dim != 128 && g.head_dim != 256) || !o.kv_int8 ||
+                      (o.kv_resident > 0 && g.head_dim != 128))) {
+        err = o.arch + ": --kv nvfp4 needs 128- or 256-wide heads, the int8 buffers (kv_int8), and streaming (--kv-resident) only at 128-wide heads";
         return nullptr;
     }
     if (o.kv_k8v5 && (g.head_dim != 256 || o.kv_resident > 0)) {
@@ -704,7 +731,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         m->gdn_index.push_back(here && k == Mixer::Gdn ? m->n_gdn++ : -1);
         m->attn_index.push_back(here && k == Mixer::Attention ? m->n_attn++ : -1);
     }
-    if (o.vision) {   // the projector stays in page-locked RAM; each request's pictures take it to the card
+    if (o.vision && !o.vision_external) {   // the projector stays in page-locked RAM; each request's pictures take it to the card
         m->mmproj = std::make_unique<vision::Mmproj>();
         m->encoder = std::make_unique<vision::CudaEncoder>();
         if (o.mmproj.empty()) {
@@ -825,11 +852,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         return nullptr;
     }
     prefill::mmq::iota(b.iota, m->rows, nullptr);
-    if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0) {
-        // the prompt chunks' VRAM copy of one layer's far cells, laid out as a session's far buffers
-        const size_t cells = (size_t) (o.max_context - kept) * g.n_kv * g.head_dim;
+    if (const int64_t kept = resident_cells(o.max_context, o.kv_resident);
+        kept < o.max_context && any_streamed_layers(g, o.max_context, o.kv_resident)) {
+        // the prompt chunks' VRAM copy of one streamed layer's far cells, laid out as a session's far buffers
+        const size_t far_cells = (size_t) (o.max_context - kept);
+        const size_t vals = (size_t) g.n_kv * g.head_dim;
         void* p = nullptr;
-        if (cudaMalloc(&p, (size_t) (o.max_context - kept) * cell_bytes(g, o.kv_format())) != cudaSuccess ||
+        if (cudaMalloc(&p, far_cells * cell_bytes(g, o.kv_format())) != cudaSuccess ||
             cudaStreamCreateWithFlags(&m->stage_side, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->stage_free, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->stage_ready, cudaEventDisableTiming) != cudaSuccess) {
@@ -841,13 +870,23 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         kernels::KvFar& f = m->stage;
         f.at = kept;
         if (o.kv_int8) {
-            f.q8.k = (int8_t*) p;
-            f.q8.v = f.q8.k + cells;
-            f.q8.ks = (uint16_t*) (f.q8.v + cells);
-            f.q8.vs = f.q8.ks + cells / 64;
+            f.q8.fp4 = o.kv_fp4;
+            if (o.kv_fp4) {
+                uint8_t* base = (uint8_t*) p;
+                f.q8.k = (int8_t*) base; base += far_cells * (vals / 2);
+                f.q8.v = (int8_t*) base; base += far_cells * (vals / 2);
+                f.q8.ks = (uint16_t*) base; base += far_cells * (vals / 16);
+                f.q8.vs = (uint16_t*) base;
+            } else {
+                const size_t cells = far_cells * vals;
+                f.q8.k = (int8_t*) p;
+                f.q8.v = f.q8.k + cells;
+                f.q8.ks = (uint16_t*) (f.q8.v + cells);
+                f.q8.vs = f.q8.ks + cells / 64;
+            }
         } else {
             f.k = (uint16_t*) p;
-            f.v = f.k + cells;
+            f.v = f.k + far_cells * vals;
         }
     }
     if (o.kv_fp4 && g.head_dim == 256 && g.attn_layers() > 0) {

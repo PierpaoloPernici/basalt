@@ -4,6 +4,7 @@
 // reference built from the same post-ln rows and adapter weights. Needs a Muse Glimmer pack (argument or
 // BASALT_MUSE_GLIMMER_PACK) and a GPU; exits 77 without either.
 #include "basalt/core/model_file.hpp"
+#include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "basalt/vision/video.hpp"
@@ -235,6 +236,38 @@ int main(int argc, char** argv) {
             const double rel = std::sqrt(sumsq / std::max(refsq, 1e-300));
             std::printf("video pooled adapter vs CPU reference: max abs %.3g, rel L2 %.3g\n", maxd, rel);
             check(rel < 5e-3 && maxd < 0.05, "the video group's compressed rows match the pooled CPU reference");
+        }
+    }
+    // --- CPU encoder (--vision cpu): the same picture and video group against the GPU path
+    {
+        vision::CpuEncoder cpu;
+        if (!cpu.init(mp, 4, true, false, err)) {
+            check(false, std::string("the CPU encoder initializes: ") + err);
+        } else {
+            std::vector<float> cpu_pic, cpu_vid;
+            const bool pic_ok = cpu.encode_padded(still, cpu_pic);
+            const bool vid_ok = cpu.encode(patches, vision::Size{w, h}, cpu_vid);
+            check(pic_ok && cpu_pic.size() == rows.size() && cpu_pic.size() == (size_t) 8 * PROJ,
+                  "the CPU encoder makes the 8 x 6656 picture rows");
+            check(vid_ok && cpu_vid.size() == video_rows.size() && cpu_vid.size() == (size_t) m * PROJ,
+                  "the CPU encoder makes the 2 x 6656 compressed video rows");
+            const auto compare = [&](const std::vector<float>& a, const std::vector<float>& b, const char* what) {
+                if (a.size() != b.size() || a.empty()) { check(false, what); return; }
+                double dot = 0, na = 0, nb = 0, sumsq = 0, maxd = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    dot += (double) a[i] * b[i];
+                    na += (double) a[i] * a[i];
+                    nb += (double) b[i] * b[i];
+                    sumsq += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
+                    maxd = std::max(maxd, std::fabs((double) a[i] - b[i]));
+                }
+                const double cos = dot / std::sqrt(std::max(na * nb, 1e-300));
+                const double rel = std::sqrt(sumsq / std::max(nb, 1e-300));
+                std::printf("%s: cpu vs gpu cos %.9f rel L2 %.4g max abs %.4g\n", what, cos, rel, maxd);
+                check(cos > 0.985 && rel < 0.2, what);
+            };
+            compare(cpu_pic, rows, "CPU picture matches the GPU path");
+            compare(cpu_vid, video_rows, "CPU video group matches the GPU path");
         }
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");

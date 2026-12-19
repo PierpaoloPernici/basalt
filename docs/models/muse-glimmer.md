@@ -60,8 +60,10 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
   answers and one Atem `<atem:function_calls>` tool call per assistant message.
 - KV cache: `--kv fp16` (default), or the hybrid `--kv int8` / `--kv nvfp4`: the 39 sliding-window layers stay fp16
   in a ring of window + prompt-chunk cells (2,048 + 4,096) and only the 13 full layers are quantized. With NVFP4 on
-  the full layers, 1M context fits a 32 GB card (about 3.7 KiB/position plus ~240 MiB of rings); `--kv-resident`
-  streaming is not available with a quantized hybrid cache.
+  the full layers, 1M context fits a 32 GB card (about 3.7 KiB/position plus ~240 MiB of rings). `--kv-resident N`
+  streams the cells past N of the 13 full layers from page-locked host memory (read over the bus by decode windows and
+  staged for prompt chunks); the 39 sliding-window rings stay on the card. `fp16`, `int8` and `nvfp4` streamed runs
+  give the resident cache's greedy tokens and their checkpoints round-trip.
 - KV quality against the BF16 reference (`basalt-bench --quality
   refs/muse-glimmer-1.5-30b/ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864`, all 417
   conversations / 322,164 rows, `role=assistant`, top 256, bootstrap 2000):
@@ -78,9 +80,12 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
   assistant config carries no `output_multiplier` or `final_logit_softcapping` (SGLang parses those as 1.0 and none
   for this draft), so the drafter's block logits are not scaled or softcapped; the pack's optional metadata keys are
   supported when another assistant specifies them.
-- Images: `--vision dynamic` (or a GPU number) starts the in-engine encoder. An image is resized to its aspect-ratio
-  patch grid (28-pixel merged cells, at most 4,096 merged tokens) and encoded on the card by the 50-layer vision tower;
-  the text model then reads its rows at the `<|patch|>` positions.
+- Images: `--vision dynamic` starts the in-engine CUDA encoder. An image is resized with Lanczos-3 to its
+  aspect-ratio patch grid (28-pixel merged cells, at most 4,096 merged tokens) and encoded on the card by the 50-layer
+  vision tower; the text model then reads its rows at the `<|patch|>` positions. `--vision cpu` runs the same tower in
+  `CpuEncoder` through the `basalt-vision` sidecar (the engine skips its own encoder with `--vision-external`); its
+  outputs match the GPU path at cosine 0.994 for pictures and 0.997 for a video group (the late BF16/FP16 layers'
+  norm amplification, as against the float reference), and it is much slower but needs no VRAM.
 - Video: `--vision dynamic` decodes/samples at 2 fps (up to 600 frames, even count rounded down), resizes each frame
   to its aspect-ratio canvas on 56-pixel compressed cells (patch 14 x merge 2 x pool 2) under 256 compressed tokens
   per group, cuts frames into two-frame temporal groups, encodes each group with both temporal taps, averages the
@@ -117,8 +122,12 @@ resampled position embeddings match to 2e-4 and early layers to cosine > 0.99999
 this check did not). For video, a 56 x 56 still looped as a video is compressed to one row (not four) and the live
 server's prompt loses the corresponding pad tokens; the pooled output follows the reference 2 x 2 average and pixel
 shuffle. The live server with `--vision dynamic` answers image requests (a 64 x 64 four-quadrant picture is read as
-red, green, blue, yellow top-left to bottom-right) and video requests. `tests/vision/video_test` checks the Muse
-sampling, 28-pixel ratio frame sizing, temporal-outer raster patch layout and first-frame timestamps. The picture
+red, green, blue, yellow top-left to bottom-right) and video requests; `--vision cpu` answers the same image and video
+requests through the CPU sidecar. `tests/vision/video_test` checks the Muse sampling, 56-pixel compressed frame
+sizing, temporal-outer raster patch layout and first-frame timestamps. `tests/models/muse_glimmer/vision_parity_test`
+also runs `CpuEncoder` on a picture and a two-frame group and compares them with the GPU rows (cosine 0.994 / 0.997,
+relative L2 0.113 / 0.076); `kv_state_test` checks `--kv-resident 512` against resident tokens and its checkpoint
+round-trip for `int8` and `nvfp4`. The picture
 patch kernel and `patchify_video` now normalize in the same float order `(v * (1/255) - 0.5) * 2`, so a still image and
 a two-frame video group of the same bytes produce identical patch rows.
 

@@ -61,11 +61,6 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"nvfp4"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt muse_glimmer")) return code;
-        if (o.kv != "fp16" && o.kv_resident > 0) {
-            basalt::log::error("basalt muse_glimmer", "--kv-resident %lld: not with --kv %s (the hybrid cache keeps its sliding rings on the card)",
-                               (long long) o.kv_resident, o.kv.c_str());
-            return 2;
-        }
         if (o.kv_resident < 0) {
             basalt::log::error("basalt muse_glimmer", "--kv-resident %lld: cells per attention layer kept in VRAM, or 0 (all)",
                                (long long) o.kv_resident);

@@ -35,6 +35,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     dense::Options o = run_options(gg, ask.context, req.sessions, req.spec, req.draft, req.vision, ask.kv, req.kv_resident);
+    o.vision_external = o.vision && !req.vision_in_engine;
     o.kv_pool = o.kv_resident == 0;
     o.kv_floor = o.kv_pool ? req.kv_floor : 0;
     dense::BlockDrafter bd;

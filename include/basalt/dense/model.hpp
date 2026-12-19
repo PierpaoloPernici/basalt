@@ -161,6 +161,7 @@ struct Options {
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     std::vector<uint64_t> layer_bytes;  ///< each layer's weight bytes in the pack (the server's weight map; empty: none)
     bool vision = false;                ///< requests may carry images
+    bool vision_external = false;      ///< --vision-external: embeddings arrive from the sidecar; no encoder in this process
     bool vision_video = true;           ///< requests may carry video groups through the shared patch preprocessor
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
     bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
@@ -265,6 +266,11 @@ uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter);
 uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter, int64_t max_context);
 /// The cells of each attention layer a session keeps on the card (kv_resident's rule).
 int64_t resident_cells(int64_t max_context, int64_t kv_resident);
+/// Whether a layer's cells past kv_resident live in page-locked host memory: only a full-attention layer is streamed;
+/// a sliding-window layer always keeps its whole ring on the card.
+bool kv_layer_streamed(int64_t max_context, int window, int64_t kv_resident);
+/// The cells of a layer kept on the card: its whole ring (or context) unless it is streamed to host memory.
+int64_t kv_layer_dev_cells(int64_t max_context, int window, int64_t kv_resident);
 /// Device bytes one session takes (its KV cells on the card, recurrent states and window rows) on a card that holds layers
 /// [lb, le) (le 0: to the last); the logits and the drafter's state on the card that holds layer 0.
 uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv = 0, int64_t kv_resident = 0, int lb = 0,

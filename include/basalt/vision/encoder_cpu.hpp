@@ -39,6 +39,8 @@ private:
         const float *ls1 = nullptr, *ls2 = nullptr;   ///< the class-token tower's layer scales
     };
     bool init_cls(const Mmproj& mp, std::string& err);
+    bool init_muse(const Mmproj& mp, std::string& err);
+    bool encode_muse(const float* patches, int gx, int gy, int pool, std::vector<float>& out, const TapFn& tap);
     const Mmproj* mp_ = nullptr;
     int threads_ = 1;
     bool round_ = false, f16_ = false;
@@ -55,6 +57,16 @@ private:
     // the class-token tower: the class token (cls_, its position summed in), a pre-norm (postw_, postb_), layer scale, 2D rotary
     // positions on interleaved pairs, and the merged rows through two products without bias
     bool cls_ = false;
+    // Muse Glimmer's tower (projector muse_glimmerv): 50 layers, 14x14 patches over two temporal taps, 16 heads of 96,
+    // axial RoPE, a 32x32 position table in the 1.5 (row, col) order, erf GELU, 2x2 pixel shuffle and the 2-layer adapter
+    bool muse_ = false;
+    struct MuseLayer {
+        const float *ln1w, *ln1b, *ln2w, *ln2b, *bq, *bk, *bv, *bo, *bup, *bdown;
+        const uint16_t *wq, *wk, *wv, *wo, *wup, *wdown;
+    };
+    std::vector<MuseLayer> muse_layers_;
+    const uint16_t *muse_wpatch_ = nullptr, *muse_fc1_ = nullptr, *muse_fc2_ = nullptr, *muse_proj_ = nullptr;
+    const float *muse_pos_ = nullptr, *muse_prew_ = nullptr, *muse_preb_ = nullptr, *muse_postw_ = nullptr, *muse_postb_ = nullptr;
     std::vector<float> cls_row_;
     // the matrices that have to be made from the file's (hy4: q, k and v as one, the convolutions as bf16 products)
     std::vector<std::vector<uint16_t>> own_w_;

@@ -213,6 +213,7 @@ class MuseGlimmer(Dialect):
     video_marker = VIDEO
     video_max_tokens = 256
     in_engine_vision = True
+    cpu_sidecar = True      # --vision cpu runs the sidecar encoder on the CPU
     # chat_template.jinja: tools and calls, an effort level, a leading system block, and every assistant message's
     # reasoning kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,

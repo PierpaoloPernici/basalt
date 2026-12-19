@@ -107,11 +107,20 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
     wm0_ = wm2_ = nullptr;
     hy4_ = false;
     cls_ = false;
+    muse_ = false;
+    muse_layers_.clear();
+    muse_wpatch_ = muse_fc1_ = muse_fc2_ = muse_proj_ = nullptr;
+    muse_pos_ = muse_prew_ = muse_preb_ = muse_postw_ = muse_postb_ = nullptr;
     edge_ = 48;
     f16_ = f16_quirks;
     threads_ = threads > 0 ? threads : (int) std::max(1u, std::thread::hardware_concurrency());
     round_ = round_bf16;
     const Hparams& h = mp.hp();
+    if (mp.projector() == "muse_glimmerv") {
+        if (!init_muse(mp, err)) return false;
+        mp_ = &mp;
+        return true;
+    }
     if (mp.find("v.class_embd")) {
         if (!init_cls(mp, err)) return false;
         mp_ = &mp;
@@ -205,6 +214,14 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
 
 bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap) {
     if (mp_ == nullptr || cls_) return false;
+    if (muse_) {
+        const Hparams& hp = mp_->hp();
+        const int gx = canvas.w / 14, gy = canvas.h / 14;
+        if (canvas.w <= 0 || canvas.h <= 0 || canvas.w % 14 != 0 || canvas.h % 14 != 0 || gx <= 0 || gy <= 0) return false;
+        const int pool = hp.video_pool_factor > 0 ? hp.video_pool_factor : 1;
+        if (gx % (2 * pool) != 0 || gy % (2 * pool) != 0 || patches.size() != (size_t) gx * gy * 1176) return false;
+        return encode_muse(patches.data(), gx, gy, pool, out, tap);
+    }
     if (canvas.w <= 0 || canvas.h <= 0 || canvas.w % 32 != 0 || canvas.h % 32 != 0) return false;
     const Hparams& hp = mp_->hp();
     const int E = hp.embd, F = hp.ffn, H = hp.heads, D = E / H, gx = canvas.w / 16, gy = canvas.h / 16;
@@ -439,7 +456,30 @@ bool CpuEncoder::init_cls(const Mmproj& mp, std::string& err) {
 }
 
 bool CpuEncoder::encode_padded(const Image& img, std::vector<float>& out, const TapFn& tap) {
-    if (mp_ == nullptr || !cls_ || img.w <= 0 || img.h <= 0 || img.rgb.size() != (size_t) img.w * img.h * 3) return false;
+    if (mp_ == nullptr) return false;
+    if (muse_) {
+        if (img.w < 28 || img.h < 28 || img.w % 14 != 0 || img.h % 14 != 0 || img.rgb.size() != (size_t) img.w * img.h * 3)
+            return false;
+        const int gx = img.w / 14, gy = img.h / 14;
+        if (gx <= 0 || gy <= 0 || (gx & 1) || (gy & 1) || (int64_t) gx * gy > INT_MAX) return false;
+        const int n = gx * gy;
+        std::vector<float> rows((size_t) n * 1176);
+        parallel_for(threads_, n, [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t) {
+                const int py = t / gx, px = t - py * gx;
+                float* dst = &rows[(size_t) t * 1176];
+                const unsigned char* src = img.rgb.data();
+                for (int j = 0; j < 1176; ++j) {
+                    const int rem = j % 588, c = rem / 196, pix = rem % 196;
+                    const int X = px * 14 + pix % 14, Y = py * 14 + pix / 14;
+                    const float v = (float) src[((size_t) Y * img.w + X) * 3 + c];
+                    dst[j] = 2.0f * (v * (1.0f / 255.0f) - 0.5f);
+                }
+            }
+        });
+        return encode_muse(rows.data(), gx, gy, 1, out, tap);
+    }
+    if (!cls_ || img.w <= 0 || img.h <= 0 || img.rgb.size() != (size_t) img.w * img.h * 3) return false;
     const Hparams& hp = mp_->hp();
     const int E = hp.embd, F = hp.ffn, H = hp.heads, P = hp.patch, PV = 3 * P * P, S = edge_;
     Geometry g;
@@ -554,6 +594,300 @@ bool CpuEncoder::encode_padded(const Image& img, std::vector<float>& out, const 
     });
     out.resize((size_t) m * Pj);
     gemm_bf16w(mid.data(), wm2_, out.data(), m, Pj, 4 * E, T, round_);
+    if (tap) tap("out", out.data(), out.size());
+    return true;
+}
+
+bool CpuEncoder::init_muse(const Mmproj& mp, std::string& err) {
+    const Hparams& h = mp.hp();
+    if (h.embd != 1536 || h.ffn != 8960 || h.heads != 16 || h.patch != 14 || h.patch_temporal != 2 ||
+        h.merge != 2 || h.layers != 50 || h.proj != 6656 || h.pos_h != 32 || h.pos_w != 32) {
+        err = "unexpected Muse Glimmer projector hyper-parameters";
+        return false;
+    }
+    auto f32 = [&](const std::string& n, int64_t e) { const auto* t = mp.need(n, 0, e, err); return t ? (const float*) t->data : nullptr; };
+    auto b16 = [&](const std::string& n, int64_t e) { const auto* t = mp.need(n, 30, e, err); return t ? (const uint16_t*) t->data : nullptr; };
+    constexpr int E = 1536, F = 8960, P = 6656;
+    muse_wpatch_ = b16("v.patch_embd.weight", (int64_t) E * 1176);
+    muse_pos_ = f32("v.position_embd.weight", (int64_t) E * 32 * 32);
+    muse_prew_ = f32("v.ln_pre.weight", E);
+    muse_preb_ = f32("v.ln_pre.bias", E);
+    muse_postw_ = f32("v.ln_post.weight", E);
+    muse_postb_ = f32("v.ln_post.bias", E);
+    muse_fc1_ = b16("mm.adapter.fc1.weight", (int64_t) 4096 * 6144);
+    muse_fc2_ = b16("mm.adapter.fc2.weight", (int64_t) 4096 * 4096);
+    muse_proj_ = b16("mm.input_projection.weight", (int64_t) P * 4096);
+    if (!muse_wpatch_ || !muse_pos_ || !muse_prew_ || !muse_preb_ || !muse_postw_ || !muse_postb_ ||
+        !muse_fc1_ || !muse_fc2_ || !muse_proj_)
+        return false;
+    muse_layers_.resize(50);
+    for (int l = 0; l < 50; ++l) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        MuseLayer& L = muse_layers_[(size_t) l];
+        L.ln1w = f32(p + "ln1.weight", E);
+        L.ln1b = f32(p + "ln1.bias", E);
+        L.ln2w = f32(p + "ln2.weight", E);
+        L.ln2b = f32(p + "ln2.bias", E);
+        L.bq = f32(p + "attn_q.bias", E);
+        L.bk = f32(p + "attn_k.bias", E);
+        L.bv = f32(p + "attn_v.bias", E);
+        L.bo = f32(p + "attn_out.bias", E);
+        L.bup = f32(p + "ffn_up.bias", F);
+        L.bdown = f32(p + "ffn_down.bias", E);
+        L.wq = b16(p + "attn_q.weight", (int64_t) E * E);
+        L.wk = b16(p + "attn_k.weight", (int64_t) E * E);
+        L.wv = b16(p + "attn_v.weight", (int64_t) E * E);
+        L.wo = b16(p + "attn_out.weight", (int64_t) E * E);
+        L.wup = b16(p + "ffn_up.weight", (int64_t) F * E);
+        L.wdown = b16(p + "ffn_down.weight", (int64_t) E * F);
+        if (!L.ln1w || !L.ln1b || !L.ln2w || !L.ln2b || !L.bq || !L.bk || !L.bv || !L.bo || !L.bup || !L.bdown ||
+            !L.wq || !L.wk || !L.wv || !L.wo || !L.wup || !L.wdown)
+            return false;
+    }
+    muse_ = true;
+    return true;
+}
+
+bool CpuEncoder::encode_muse(const float* patches, int gx, int gy, int pool, std::vector<float>& out, const TapFn& tap) {
+    constexpr int E = 1536, F = 8960, Hh = 16, D = 96, P = 6656, MPOS = 32;
+    const Hparams& hp = mp_->hp();
+    const int n = gx * gy;
+    if (n <= 0 || pool < 1 || gx % (2 * pool) != 0 || gy % (2 * pool) != 0) return false;
+    const int T = threads_;
+    const float eps = hp.eps > 0.f ? hp.eps : 1e-5f;
+    const float perceps = hp.perception_eps > 0.f ? hp.perception_eps : 1e-5f;
+    const auto bf = [](float v) { return hy4::unbf16(hy4::bf16_of(v)); };
+    std::vector<float> x((size_t) n * E), h((size_t) n * E), qv((size_t) n * E), kv((size_t) n * E), vv((size_t) n * E),
+        att((size_t) n * E);
+    std::vector<float> tmp((size_t) n * E), ffn((size_t) n * F);
+    // patch embedding, rows in raster order (the GPU's window order is a permutation that the window attention and
+    // scatter undo)
+    gemm_bf16w(patches, muse_wpatch_, x.data(), n, E, 1176, T, round_);
+    // 32 x 32 learned position table: 1.5 (row = patch row, col = patch column), bilinear with zero padding
+    {
+        const bool use_ij = hp.use_ij_pos_encoding;
+        auto taps = [](int size, int i, int& i0, int& i1, float& w0, float& w1) {
+            const float src = ((float) i + 0.5f) * (float) MPOS / (float) size - 0.5f;
+            const float fl = floorf(src);
+            const int a = (int) fl;
+            w0 = fmaxf(1.0f - fabsf(src - fl), 0.0f);
+            w1 = fmaxf(1.0f - fabsf(src - fl - 1.0f), 0.0f);
+            if (a < 0 || a >= MPOS) w0 = 0.f;
+            if (a + 1 < 0 || a + 1 >= MPOS) w1 = 0.f;
+            i0 = std::min(std::max(a, 0), MPOS - 1);
+            i1 = std::min(std::max(a + 1, 0), MPOS - 1);
+        };
+        parallel_for(T, n, [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t) {
+                const int py = t / gx, px = t - py * gx;
+                int y0, y1, x0, x1;
+                float wy0, wy1, wx0, wx1;
+                if (use_ij) {
+                    taps(gy, py, y0, y1, wy0, wy1);
+                    taps(gx, px, x0, x1, wx0, wx1);
+                } else {
+                    // 1.0: row = raster / gy on axis gx, col = raster % gy on axis gy
+                    taps(gx, t / gy, y0, y1, wy0, wy1);
+                    taps(gy, t % gy, x0, x1, wx0, wx1);
+                }
+                const float w00 = wy0 * wx0, w01 = wy0 * wx1, w10 = wy1 * wx0, w11 = wy1 * wx1;
+                const float *p00 = &muse_pos_[((size_t) y0 * MPOS + x0) * E], *p01 = &muse_pos_[((size_t) y0 * MPOS + x1) * E];
+                const float *p10 = &muse_pos_[((size_t) y1 * MPOS + x0) * E], *p11 = &muse_pos_[((size_t) y1 * MPOS + x1) * E];
+                float* row = &x[(size_t) t * E];
+                for (int c = 0; c < E; ++c) row[c] += p00[c] * w00 + p01[c] * w01 + p10[c] * w10 + p11[c] * w11;
+            }
+        });
+    }
+    if (tap) tap("embed", x.data(), x.size());
+    // ln_pre, rounded to bf16 as the GPU's layer norm output
+    layer_norm(x.data(), muse_prew_, muse_preb_, h.data(), n, E, eps, T);
+    if (round_) for (float& v : h) v = bf(v);
+    x.swap(h);
+    const float inv_sqrt_d = 1.0f / sqrtf((float) D);
+    for (int l = 0; l < 50; ++l) {
+        const MuseLayer& L = muse_layers_[(size_t) l];
+        layer_norm(x.data(), L.ln1w, L.ln1b, h.data(), n, E, eps, T);
+        gemm_bf16w(h.data(), L.wq, qv.data(), n, E, E, T, round_);
+        gemm_bf16w(h.data(), L.wk, kv.data(), n, E, E, T, round_);
+        gemm_bf16w(h.data(), L.wv, vv.data(), n, E, E, T, round_);
+        parallel_for(T, n, [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t) {
+                const int ph = t / gx, pw = t - ph * gx;
+                float* qrow = &qv[(size_t) t * E];
+                float* krow = &kv[(size_t) t * E];
+                float* vrow = &vv[(size_t) t * E];
+                for (int i = 0; i < E; ++i) {
+                    qrow[i] += L.bq[i];
+                    krow[i] += L.bk[i];
+                    vrow[i] += L.bv[i];
+                }
+                for (int part = 0; part < 2; ++part) {
+                    float* v = part == 0 ? qrow : krow;
+                    for (int hd = 0; hd < Hh; ++hd) {
+                        float* e = v + hd * D;
+                        for (int d = 0; d < 48; ++d) {
+                            const int f = d < 24 ? d : d - 24;
+                            const float inv = 1.0f / powf(10000.0f, (float) f / 24.0f);
+                            const float th = (float) (d < 24 ? pw + 1 : ph + 1) * inv;
+                            const float sn = sinf(th), cs = cosf(th);
+                            const float a = e[d], b = e[d + 48];
+                            e[d] = a * cs - b * sn;
+                            e[d + 48] = b * cs + a * sn;
+                        }
+                    }
+                }
+                if (round_) {  // q/k/v are stored fp16 on the GPU
+                    for (int i = 0; i < E; ++i) {
+                        qrow[i] = f16_round(qrow[i]);
+                        krow[i] = f16_round(krow[i]);
+                        vrow[i] = f16_round(vrow[i]);
+                    }
+                }
+            }
+        });
+        // attention: head Hh of D, over the whole picture or its 32 x 32 window for the windowed layers
+        const int Wgrid = hp.window_grid > 0 ? hp.window_grid : 32;
+        const bool win = (size_t) l < hp.window_attention.size() && hp.window_attention[(size_t) l] != 0;
+        parallel_for(T, n, [&](int t0, int t1) {
+            std::vector<float> scores;
+            for (int t = t0; t < t1; ++t) {
+                const int py = t / gx, px = t - py * gx;
+                const int wy = py / Wgrid, wx = px / Wgrid;
+                std::vector<int> keys;
+                if (!win) {
+                    keys.resize((size_t) n);
+                    for (int k = 0; k < n; ++k) keys[(size_t) k] = k;
+                } else {
+                    const int y0 = wy * Wgrid, y1 = std::min(gy, y0 + Wgrid);
+                    const int x0 = wx * Wgrid, x1 = std::min(gx, x0 + Wgrid);
+                    keys.reserve((size_t) (y1 - y0) * (x1 - x0));
+                    for (int ky = y0; ky < y1; ++ky)
+                        for (int kx = x0; kx < x1; ++kx) keys.push_back(ky * gx + kx);
+                }
+                scores.resize(keys.size());
+                const float* qi = qv.data() + (size_t) t * E;
+                for (int hd = 0; hd < Hh; ++hd) {
+                    const float* q = qi + hd * D;
+                    float mx = -INFINITY;
+                    for (size_t ki = 0; ki < keys.size(); ++ki) {
+                        const float* k = kv.data() + (size_t) keys[ki] * E + hd * D;
+                        float s = 0;
+                        for (int d = 0; d < D; ++d) s += q[d] * k[d];
+                        s *= inv_sqrt_d;
+                        scores[ki] = s;
+                        mx = std::max(mx, s);
+                    }
+                    float sum = 0;
+                    for (size_t ki = 0; ki < keys.size(); ++ki) {
+                        scores[ki] = expf(scores[ki] - mx);
+                        sum += scores[ki];
+                    }
+                    const float inv = 1.0f / sum;
+                    float* o = &att[(size_t) t * E + hd * D];
+                    for (int d = 0; d < D; ++d) o[d] = 0.0f;
+                    for (size_t ki = 0; ki < keys.size(); ++ki) {
+                        const float w = scores[ki] * inv;
+                        const float* v = vv.data() + (size_t) keys[ki] * E + hd * D;
+                        for (int d = 0; d < D; ++d) o[d] += w * v[d];
+                    }
+                }
+            }
+        });
+        if (round_) for (float& v : att) v = bf(v);
+        gemm_bf16w(att.data(), L.wo, tmp.data(), n, E, E, T, round_);
+        parallel_for(T, n, [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t)
+                for (int c = 0; c < E; ++c) x[(size_t) t * E + c] += tmp[(size_t) t * E + c] + L.bo[c];
+        });
+        layer_norm(x.data(), L.ln2w, L.ln2b, h.data(), n, E, eps, T);
+        gemm_bf16w(h.data(), L.wup, ffn.data(), n, F, E, T, round_);
+        parallel_for(T, n, [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t) {
+                float* row = &ffn[(size_t) t * F];
+                for (int c = 0; c < F; ++c) row[c] = gelu_erf(row[c] + L.bup[c]);
+                if (round_) for (int c = 0; c < F; ++c) row[c] = bf(row[c]);
+            }
+        });
+        gemm_bf16w(ffn.data(), L.wdown, tmp.data(), n, E, F, T, round_);
+        parallel_for(T, n, [&](int t0, int t1) {
+            for (int t = t0; t < t1; ++t)
+                for (int c = 0; c < E; ++c) x[(size_t) t * E + c] += tmp[(size_t) t * E + c] + L.bdown[c];
+        });
+        if (tap) tap("layer_out." + std::to_string(l), x.data(), x.size());
+    }
+    // ln_post, then the optional video spatial average (pool x pool) before pixel shuffle 2
+    layer_norm(x.data(), muse_postw_, muse_postb_, h.data(), n, E, eps, T);
+    if (round_) for (float& v : h) v = bf(v);
+    if (tap) tap("post_ln", h.data(), h.size());
+    const int pgx = gx / pool, pgy = gy / pool, pn = pgx * pgy;
+    std::vector<float> pooled;
+    const float* hidden = h.data();
+    if (pool > 1) {
+        pooled.resize((size_t) pn * E);
+        const float inv = 1.0f / (float) (pool * pool);
+        parallel_for(T, pn, [&](int t0, int t1) {
+            for (int r = t0; r < t1; ++r) {
+                const int by = r / pgx, bx = r % pgx;
+                for (int c = 0; c < E; ++c) {
+                    float acc = 0;
+                    for (int dy = 0; dy < pool; ++dy)
+                        for (int dx = 0; dx < pool; ++dx)
+                            acc += h[(size_t) ((by * pool + dy) * gx + bx * pool + dx) * E + c];
+                    float v = acc * inv;
+                    pooled[(size_t) r * E + c] = round_ ? bf(v) : v;
+                }
+            }
+        });
+        hidden = pooled.data();
+    }
+    const int m = pn / 4;
+    std::vector<float> act((size_t) m * 4 * E);
+    parallel_for(T, m, [&](int t0, int t1) {
+        const int mw = pgx / 2;
+        for (int r = t0; r < t1; ++r) {
+            const int by = r / mw, bx = r % mw;
+            float* dst = &act[(size_t) r * 4 * E];
+            for (int e = 0; e < E; ++e)
+                for (int q = 0; q < 4; ++q) {
+                    const int dy = q / 2, dx = q % 2;
+                    const int sr = (2 * by + dy) * pgx + (2 * bx + dx);
+                    dst[e * 4 + q] = hidden[(size_t) sr * E + e];
+                }
+        }
+    });
+    std::vector<float> mid((size_t) m * 4096);
+    gemm_bf16w(act.data(), muse_fc1_, mid.data(), m, 4096, 4 * E, T, round_);
+    parallel_for(T, m, [&](int t0, int t1) {
+        for (size_t i = (size_t) t0 * 4096; i < (size_t) t1 * 4096; ++i) {
+            float v = gelu_erf(mid[i]);
+            mid[i] = round_ ? bf(v) : v;
+        }
+    });
+    std::vector<float> mid2((size_t) m * 4096);
+    gemm_bf16w(mid.data(), muse_fc2_, mid2.data(), m, 4096, 4096, T, round_);
+    parallel_for(T, m, [&](int t0, int t1) {
+        for (size_t i = (size_t) t0 * 4096; i < (size_t) t1 * 4096; ++i) {
+            float v = gelu_erf(mid2[i]);
+            mid2[i] = round_ ? bf(v) : v;
+        }
+    });
+    std::vector<float> proj((size_t) m * P);
+    gemm_bf16w(mid2.data(), muse_proj_, proj.data(), m, P, 4096, T, round_);
+    out.resize((size_t) m * P);
+    // Muse's weightless perception RMS norm rounds its input to bf16 before the sum of squares
+    parallel_for(T, m, [&](int t0, int t1) {
+        for (int r = t0; r < t1; ++r) {
+            const float* xr = &proj[(size_t) r * P];
+            float* yr = &out[(size_t) r * P];
+            float q = 0.f;
+            for (int c = 0; c < P; ++c) {
+                const float v = bf(xr[c]);
+                q += v * v;
+            }
+            const float inv = 1.0f / sqrtf(q / (float) P + perceps);
+            for (int c = 0; c < P; ++c) yr[c] = bf(xr[c]) * inv;
+        }
+    });
     if (tap) tap("out", out.data(), out.size());
     return true;
 }
