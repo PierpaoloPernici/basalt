@@ -118,7 +118,25 @@ fixed prompt `954,7963,323,11698,373` (`basalt --model ... --tokens 954,7963,323
 --max-new 128 --spec 16 --temperature 0`) accepts 118 of 135 drafts (87.4%) over 9 windows, 14.11 tokens per window
 (draft 2.75 ms, verify 17.16 ms). Live chat at temperature 1 with top-k 64 accepts about 39-40%.
 
-The vision tower was checked against a NumPy reference built from the pack's `vision/mmproj`: on a 56 x 56 picture the
+`tools/muse_glimmer_vision_reference.py` is the committed 50-layer float32 NumPy oracle of the vision tower. It reads
+`vision/mmproj` from the pack in place and runs the complete picture/video path (patch embedding, 1.5 position order,
+50 ViT layers with window/full attention and axial RoPE, `ln_post`, optional 2x2 video pool, pixel shuffle, adapter
+and perception norm):
+
+```sh
+python tools/muse_glimmer_vision_reference.py --pack models/Muse-Glimmer-1.5-30B-NVFP4.basalt \
+    --pattern 112x56 --dump /tmp/muse_vis_ref --out /tmp/muse_vis_ref/out.npy
+python tools/muse_glimmer_vision_reference.py --pack models/Muse-Glimmer-1.5-30B-NVFP4.basalt \
+    --pattern 112x56 --video --out /tmp/muse_vis_ref/video.npy
+build/muse_glimmer_vision_parity /abs/path/Muse-Glimmer-1.5-30B-NVFP4.basalt /tmp/muse_vis_ref
+```
+
+On that 112 x 56 pattern the engine matches the oracle at embed cosine 0.9999998, post-ln cosine 0.9971 (relative L2
+0.076), picture rows cosine 0.9981 (relative L2 0.062) and video rows cosine 0.9997 (relative L2 0.024); all 50
+`layer_out.N` taps were checked with minimum cosine 0.977 and worst relative L2 0.214 (the late BF16/FP16 norm
+amplification). `--image photo.png` decodes and resizes an image with Pillow before the same forward.
+
+The vision tower was also checked against a NumPy reference built from the pack's `vision/mmproj`: on a 56 x 56 picture the
 position-embedding + patch rows match to 1e-6 and early layers to the BF16/FP16 rounding of the stack (cosine
 > 0.999998); a 476 x 28 picture crosses two 32-patch windows; with the 1.5 `use_ij_pos_encoding` row/column order its
 resampled position embeddings match to 2e-4 and early layers to cosine > 0.999998 (the 1.0 swapped order used before

@@ -1,8 +1,10 @@
 // tests/models/muse_glimmer/vision_parity_test.cpp - the Muse Glimmer vision tower through the pack's vision/mmproj:
 // the 1.5 use_ij position order on a non-square picture (the embed tap's spatial deltas against the position table) and
 // the video compression ratio 4 path (2x2 pool before pixel shuffle, then the adapter) against an independent CPU
-// reference built from the same post-ln rows and adapter weights. Needs a Muse Glimmer pack (argument or
-// BASALT_MUSE_GLIMMER_PACK) and a GPU; exits 77 without either.
+// reference built from the same post-ln rows and adapter weights; the CPU encoder against the GPU path; and, when a
+// second argument points at a directory made by `tools/muse_glimmer_vision_reference.py --dump DIR`, all 50 layer taps,
+// post_ln and the picture/video outputs against that 50-layer float32 NumPy oracle. Needs a Muse Glimmer pack (argument
+// or BASALT_MUSE_GLIMMER_PACK) and a GPU; exits 77 without either.
 #include "basalt/core/model_file.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
@@ -16,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <string>
 #include <vector>
@@ -42,6 +45,42 @@ uint16_t f32bf16(float f) {
     return (uint16_t) (u >> 16);
 }
 float bf16r(float f) { return bf16f(f32bf16(f)); }
+
+bool load_npy(const std::string& path, std::vector<float>& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    char magic[6];
+    f.read(magic, 6);
+    if (!f || std::memcmp(magic, "\x93NUMPY", 6) != 0) return false;
+    unsigned char ver[2];
+    f.read((char*) ver, 2);
+    uint32_t hlen = 0;
+    if (ver[0] == 1) {
+        unsigned char b[2];
+        f.read((char*) b, 2);
+        hlen = (uint32_t) (b[0] | (b[1] << 8));
+    } else {
+        unsigned char b[4];
+        f.read((char*) b, 4);
+        hlen = (uint32_t) b[0] | ((uint32_t) b[1] << 8) | ((uint32_t) b[2] << 16) | ((uint32_t) b[3] << 24);
+    }
+    std::string header(hlen, '\0');
+    f.read(header.data(), (std::streamsize) hlen);
+    if (!f || header.find("'<f4'") == std::string::npos) return false;
+    const size_t lp = header.find('('), rp = header.find(')', lp);
+    if (lp == std::string::npos || rp == std::string::npos) return false;
+    size_t total = 1;
+    for (size_t i = lp + 1; i < rp;) {
+        while (i < rp && !std::isdigit((unsigned char) header[i])) ++i;
+        if (i >= rp) break;
+        size_t v = 0;
+        while (i < rp && std::isdigit((unsigned char) header[i])) v = v * 10 + (size_t) (header[i++] - '0');
+        total *= v;
+    }
+    out.resize(total);
+    f.read((char*) out.data(), (std::streamsize) (total * sizeof(float)));
+    return (bool) f;
+}
 
 void taps_of(int side, int size, int i, int& i0, int& i1, float& w0, float& w1) {
     const float src = ((float) i + 0.5f) * (float) side / (float) size - 0.5f;
@@ -78,6 +117,7 @@ std::vector<float> round_rows(const std::vector<float>& x) {
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MUSE_GLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
+    const std::string ref_dir = argc > 2 ? argv[2] : "";
     int devices = 0;
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSE_GLIMMER_PACK) or no GPU\n");
@@ -268,6 +308,76 @@ int main(int argc, char** argv) {
             };
             compare(cpu_pic, rows, "CPU picture matches the GPU path");
             compare(cpu_vid, video_rows, "CPU video group matches the GPU path");
+        }
+    }
+    // --- optional full 50-layer oracle dump from tools/muse_glimmer_vision_reference.py --dump DIR
+    if (!ref_dir.empty()) {
+        const auto compare = [&](const std::string& name, const std::vector<float>& got) {
+            std::vector<float> want;
+            if (!load_npy(ref_dir + "/" + name + ".npy", want)) {
+                check(false, "oracle file " + name + ".npy is readable");
+                return;
+            }
+            if (want.size() != got.size() || got.empty()) {
+                check(false, "oracle " + name + " matches the engine shape");
+                return;
+            }
+            double dot = 0, na = 0, nb = 0, sq = 0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                const double a = got[i], b = want[i];
+                dot += a * b; na += a * a; nb += b * b; sq += (a - b) * (a - b);
+            }
+            const double cos = dot / std::sqrt(std::max(na * nb, 1e-300));
+            const double rel = std::sqrt(sq / std::max(nb, 1e-300));
+            std::printf("vision oracle %-12s n=%zu cos %.7f rel L2 %.4g\n", name.c_str(), got.size(), cos, rel);
+            check(cos > 0.97 && rel < 0.25, "the engine matches the 50-layer NumPy oracle for " + name);
+        };
+        if (const auto it = taps.find("embed"); it != taps.end()) compare("embed", it->second);
+        if (const auto it = taps.find("post_ln"); it != taps.end()) compare("post_ln", it->second);
+        compare("out", rows);
+        std::vector<float> want_video;
+        if (load_npy(ref_dir + "/video.npy", want_video)) {
+            if (want_video.size() != video_rows.size() || video_rows.empty()) {
+                check(false, "oracle video.npy matches the engine video shape");
+            } else {
+                double dot = 0, na = 0, nb = 0, sq = 0;
+                for (size_t i = 0; i < video_rows.size(); ++i) {
+                    dot += (double) video_rows[i] * want_video[i];
+                    na += (double) video_rows[i] * video_rows[i];
+                    nb += (double) want_video[i] * want_video[i];
+                    sq += ((double) video_rows[i] - want_video[i]) * ((double) video_rows[i] - want_video[i]);
+                }
+                const double cos = dot / std::sqrt(std::max(na * nb, 1e-300));
+                const double rel = std::sqrt(sq / std::max(nb, 1e-300));
+                std::printf("vision oracle video        n=%zu cos %.7f rel L2 %.4g\n", video_rows.size(), cos, rel);
+                check(cos > 0.97 && rel < 0.25, "the engine matches the 50-layer NumPy oracle for video");
+            }
+        }
+        // per-layer taps, when the dump has them: all 50 layer_out.N checked
+        int checked_layers = 0;
+        double min_cos = 1.0, worst_rel = 0.0;
+        for (int l = 0; l < 50; ++l) {
+            const std::string name = "layer_out." + std::to_string(l);
+            const auto it = taps.find(name);
+            std::vector<float> want;
+            if (it == taps.end() || !load_npy(ref_dir + "/" + name + ".npy", want) || want.size() != it->second.size() || want.empty())
+                continue;
+            double dot = 0, na = 0, nb = 0, sq = 0;
+            for (size_t i = 0; i < want.size(); ++i) {
+                const double a = it->second[i], b = want[i];
+                dot += a * b; na += a * a; nb += b * b; sq += (a - b) * (a - b);
+            }
+            const double cos = dot / std::sqrt(std::max(na * nb, 1e-300));
+            const double rel = std::sqrt(sq / std::max(nb, 1e-300));
+            min_cos = std::min(min_cos, cos);
+            worst_rel = std::max(worst_rel, rel);
+            ++checked_layers;
+        }
+        if (checked_layers > 0) {
+            std::printf("vision oracle 50 layers: %d layer_out taps, min cos %.7f, worst rel L2 %.4g\n", checked_layers,
+                        min_cos, worst_rel);
+            check(checked_layers == 50 && min_cos > 0.95 && worst_rel < 0.35,
+                  "all 50 layer outputs match the 50-layer NumPy oracle");
         }
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
