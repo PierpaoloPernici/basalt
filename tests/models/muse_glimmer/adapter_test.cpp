@@ -105,6 +105,8 @@ int main(int argc, char** argv) {
             dense::BlockDrafter bd;
             err.clear();
             check(muse_glimmer::block_meta(gg, bd, g.n_embd, g.n_layers, err), "the pack's DFlash 2 block drafter shape");
+            check(bd.output_mult == 1.0f && bd.logit_softcap == 0.0f,
+                  "the assistant leaves the drafter head logits unscaled (output_multiplier 1, no softcap)");
             check(bd.present && bd.block == 16 && bd.mask_id == 201818 && bd.conv_group == 16 && bd.rank == 256 &&
                       bd.top_k == 16 && bd.window == 2048 && bd.n_head == 32 && bd.n_kv == 8 && bd.head_dim == 128 &&
                       bd.target_layers == std::vector<int>({1, 13, 25, 37, 49}) && bd.layers.size() == 5,

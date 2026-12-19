@@ -13,6 +13,8 @@ their "+1"), one layer at a time so the whole model is never float32 in host mem
     python tools/muse_glimmer_reference.py --pack M.basalt --tokens 1,2,3 --generate 8      # greedy tokens
     python tools/muse_glimmer_reference.py --pack M.basalt --tokens ... --logits-out L.npy  # every row's logits
     python tools/muse_glimmer_reference.py --pack M.basalt --tokens ... --dump DIR         # per-layer streams
+    python tools/muse_glimmer_reference.py --pack M.basalt --tokens ... --draft-out D.npy  # DFlash-2 draft ids/conf
+    python tools/muse_glimmer_reference.py --pack M.basalt --tokens ... --draft-logits-out L.npy
     python tools/muse_glimmer_reference.py --pack M.basalt --checkpoint DIR --tokens ...   # the release's weights
 
 Needs numpy.
@@ -143,6 +145,37 @@ class PackWeights:
             w = planes_dequant(raw, rows, r0, n, K, scale)
             out[:, r0:r0 + n] = x @ w.T
         return out
+
+    def f32_vector(self, name: str) -> np.ndarray:
+        t = self.tens[name]
+        if t["type"] != "F32":
+            raise ValueError(f"{name}: type {t['type']}, expected F32")
+        return np.asarray(self._raw(name)).view("<f4").astype(np.float32)
+
+    def bf16_vector(self, name: str) -> np.ndarray:
+        t = self.tens[name]
+        if t["type"] != "BF16":
+            raise ValueError(f"{name}: type {t['type']}, expected BF16")
+        u = np.asarray(self._raw(name)).view("<u2").astype(np.uint32) << 16
+        return u.view(np.float32)
+
+    def matrix(self, name: str) -> np.ndarray:
+        """A drafter matrix (NVFP4_PLANES, Q8_0 or BF16) as float32 [rows, K]; the pack's gguf shape is [K, rows]."""
+        rows, K = self._rows_cols(name)
+        t = self.tens[name]
+        if t["type"] == "NVFP4_PLANES":
+            scale = float(np.asarray(self._raw(name[:-len(".weight")] + ".scale")).view("<f4")[0])
+            return planes_dequant(np.asarray(self._raw(name)), rows, 0, rows, K, scale)
+        if t["type"] == "Q8_0":
+            blocks = np.asarray(self._raw(name), dtype=np.uint8).reshape(rows, K // 32, 34)
+            d = blocks[:, :, :2].copy().view("<f2").astype(np.float32)
+            q = blocks[:, :, 2:].copy().view(np.int8).astype(np.float32)
+            return (q * d).reshape(rows, K)
+        if t["type"] == "BF16":
+            return self.bf16_vector(name).reshape(rows, K)
+        if t["type"] == "F32":
+            return self.f32_vector(name).reshape(rows, K)
+        raise ValueError(f"{name}: type {t['type']}")
 
 
 class CheckpointWeights(PackWeights):
@@ -391,13 +424,15 @@ class Reference:
         x = x + centered(down, w.norm(f"blk.{l}.post_ffw_norm.weight"), c.post_eps)
         return x
 
-    def forward(self, ids, cache: Cache):
+    def forward(self, ids, cache: Cache, capture: dict | None = None):
         c = self.c
         T = len(ids)
         pos = np.arange(cache.pos, cache.pos + T, dtype=np.int64)
         x = rms(self.w.embed_rows(ids), None, c.eps)
         for l in range(c.n_layers):
             x = self.layer(f"blk.{l}.", x, pos, cache, l)
+            if capture is not None and l in capture:
+                capture[l] = x.copy()
             if self.dump is not None:
                 self.dump[f"layer{l}"] = x.copy()
         h = rms(x, self.w.norm("output_norm.weight"), c.eps)
@@ -432,6 +467,165 @@ def greedy(ref: Reference, prompt, n, logits_out=None, dump=None):
     return out
 
 
+class DraftReference:
+    """The DFlash 2 drafter's block forward (non-causal attention, two-tap grouped convolutions, selector) on the
+    pack's `dflash.*` tensors: the float32 oracle for the engine's blocking drafter.  The head is the target's; the
+    assistant's config carries no `output_multiplier` / `final_logit_softcapping`, so its logits stay unscaled (as
+    SGLang's parse defaults)."""
+
+    def __init__(self, w: PackWeights):
+        self.w = w
+        kv = w.kv
+        A = "muse_glimmer.dflash."
+        self.block = int(kv[A + "block_size"])
+        self.mask_id = int(kv[A + "mask_token_id"])
+        self.n_layers = int(kv[A + "block_count"])
+        self.n_head = int(kv[A + "attention.head_count"])
+        self.n_kv = int(kv[A + "attention.head_count_kv"])
+        self.head_dim = int(kv[A + "attention.key_length"])
+        self.eps = float(kv[A + "attention.layer_norm_rms_epsilon"])
+        self.theta = float(kv[A + "rope.freq_base"])
+        self.top_k = int(kv[A + "selector_top_k"])
+        self.rank = int(kv[A + "selector_rank"])
+        self.norm_h = int(kv[A + "conv_group"])
+        self.target_layers = [int(x) for x in kv[A + "target_layers"]]
+        self.output_mult = float(kv.get(A + "output_multiplier", 1.0))
+        self.softcap = float(kv.get(A + "final_logit_softcapping", 0.0))
+        c = Config(kv)
+        self.vocab = c.vocab
+        self.H = c.H
+
+    def _rms(self, x, w, eps):
+        v = (x.astype(np.float32) ** 2).mean(-1, keepdims=True)
+        return x * np.power(v + np.float32(eps), np.float32(-0.5)) * w
+
+    def _rope(self, x, positions, head_dim):
+        inv = 1.0 / (np.float32(self.theta) ** (np.arange(0, head_dim, 2, dtype=np.float32) / head_dim))
+        ang = positions.astype(np.float32)[:, None] * inv[None, :]
+        emb = np.concatenate([ang, ang], -1)
+        cos = np.cos(emb).astype(np.float32)[:, None, :]
+        sin = np.sin(emb).astype(np.float32)[:, None, :]
+        half = head_dim // 2
+        rot = np.concatenate([-x[..., half:], x[..., :half]], -1)
+        return x * cos + rot * sin
+
+    def _conv(self, x, delta, base, groups):
+        T, H = x.shape
+        group = H // groups
+        taps = base.shape[0]
+        blk = x.reshape(T, groups, group)
+        coeff = base.reshape(1, taps, groups, group) + delta[:, :, :, None]
+        out = np.zeros_like(blk)
+        for tap in range(taps):
+            src = blk if tap == 0 else np.concatenate([np.zeros_like(blk[:tap]), blk[:-tap]], 0)
+            out = out + coeff[:, tap, :, :] * src
+        return out.reshape(T, H)
+
+    def forward(self, prompt, anchor, pos0, taps):
+        """`taps` maps each target layer id to the target's hidden rows [len(prompt), H]; returns the 15 draft ids and
+        their confidence, plus the unscaled/transformed block logits [block - 1, vocab]."""
+        w = self.w
+        H, eps = self.H, self.eps
+        ctx = np.zeros((len(prompt), H), np.float32)
+        for j, tl in enumerate(self.target_layers):
+            ctx += taps[tl] @ w.matrix(f"dflash.fc.{j}.weight").T
+        ctx = self._rms(ctx, w.f32_vector("dflash.hidden_norm.weight"), eps)
+        ctx_pos = np.arange(0, len(prompt), dtype=np.int64)
+        B = self.block
+        x = w.embed_rows([anchor] + [self.mask_id] * (B - 1)).astype(np.float32)
+        b_pos = np.arange(pos0, pos0 + B, dtype=np.int64)
+        n_head, n_kv, hd = self.n_head, self.n_kv, self.head_dim
+        group = n_head // n_kv
+        groups = H // self.norm_h
+        for l in range(self.n_layers):
+            p = f"dflash.blk.{l}."
+            # context K/V: only the K/V projections, K norm and RoPE (no input norm or convolution)
+            k_ctx = (ctx @ w.matrix(p + "attn_k.weight").T).reshape(len(prompt), n_kv, hd)
+            k_ctx = self._rms(k_ctx, w.f32_vector(p + "attn_k_norm.weight")[None, None, :], eps)
+            k_ctx = self._rope(k_ctx, ctx_pos, hd)
+            v_ctx = (ctx @ w.matrix(p + "attn_v.weight").T).reshape(len(prompt), n_kv, hd)
+            # block attention convolution's prepare: projection of normed rows, then side-0 convolution
+            xn = self._rms(x, w.f32_vector(p + "attn_norm.weight"), eps)
+            coeff = (xn @ w.matrix(p + "attn_conv.weight").T).reshape(B, 2, 2, groups)
+            base = w.f32_vector(p + "attn_conv.base").reshape(2, 2, H)
+            hin = self._conv(xn, coeff[:, 0, :, :], base[0], groups)
+            q = (hin @ w.matrix(p + "attn_q.weight").T).reshape(B, n_head, hd)
+            k = (hin @ w.matrix(p + "attn_k.weight").T).reshape(B, n_kv, hd)
+            v = (hin @ w.matrix(p + "attn_v.weight").T).reshape(B, n_kv, hd)
+            q = self._rms(q, w.f32_vector(p + "attn_q_norm.weight")[None, None, :], eps)
+            k = self._rms(k, w.f32_vector(p + "attn_k_norm.weight")[None, None, :], eps)
+            q = self._rope(q, b_pos, hd)
+            k = self._rope(k, b_pos, hd)
+            k_all = np.concatenate([k_ctx, k], 0)
+            v_all = np.concatenate([v_ctx, v], 0)
+            kexp = np.repeat(k_all, group, axis=1)
+            vexp = np.repeat(v_all, group, axis=1)
+            scores = np.einsum("bhd,shd->hbs", q, kexp) * np.float32(hd ** -0.5)
+            out = np.einsum("hbs,shd->bhd", softmax(scores), vexp).reshape(B, n_head * hd)
+            o = out @ w.matrix(p + "attn_output.weight").T
+            x = x + self._conv(o, coeff[:, 1, :, :], base[1], groups)
+            # FFN convolution, SwiGLU MLP, side-1 convolution and residual
+            xn2 = self._rms(x, w.f32_vector(p + "post_attention_norm.weight"), eps)
+            fcoeff = (xn2 @ w.matrix(p + "ffn_conv.weight").T).reshape(B, 2, 2, groups)
+            fbase = w.f32_vector(p + "ffn_conv.base").reshape(2, 2, H)
+            fin = self._conv(xn2, fcoeff[:, 0, :, :], fbase[0], groups)
+            gate = fin @ w.matrix(p + "ffn_gate.weight").T
+            up = fin @ w.matrix(p + "ffn_up.weight").T
+            down = (silu(gate) * up) @ w.matrix(p + "ffn_down.weight").T
+            x = x + self._conv(down, fcoeff[:, 1, :, :], fbase[1], groups)
+        hn = self._rms(x, w.f32_vector("dflash.norm.weight"), eps)
+        pred_h = hn[1:].astype(np.float32)
+        logits = w.head_logits(pred_h, self.vocab)
+        if self.output_mult != 1.0:
+            logits = logits * np.float32(self.output_mult)
+        if self.softcap > 0.0:
+            logits = np.float32(self.softcap) * np.tanh(logits / np.float32(self.softcap))
+        # row log probabilities and the top-k candidates (ties to the lower id, as row_logprobs)
+        mx = logits.max(-1, keepdims=True)
+        lse = mx + np.log(np.exp(logits - mx).sum(-1, keepdims=True))
+        logp = logits - lse
+        n = B - 1
+        cand_ids = np.zeros((n, self.top_k), np.int32)
+        cand_vals = np.zeros((n, self.top_k), np.float32)
+        for r in range(n):
+            idx = np.argpartition(-logits[r], self.top_k - 1)[:self.top_k]
+            order = sorted(idx.tolist(), key=lambda i: (-float(logits[r, i]), int(i)))
+            cand_ids[r] = order
+            cand_vals[r] = logp[r, order]
+        sel_h = pred_h @ w.matrix("dflash.selector.hidden.weight").T
+        pred = w.bf16_vector("dflash.selector.pred").reshape(self.vocab, self.rank)
+        succ = w.bf16_vector("dflash.selector.succ").reshape(self.vocab, self.rank)
+        ids, confs = [], []
+        prev = anchor
+        for p in range(n):
+            scores = np.empty(self.top_k, np.float32)
+            for k in range(self.top_k):
+                cand = int(cand_ids[p, k])
+                v = np.sum((pred[prev].astype(np.float32) * sel_h[p]) * succ[cand].astype(np.float32))
+                scores[k] = cand_vals[p, k] + v
+            best = int(np.argmax(scores))
+            best_s = float(scores[best])
+            z = float(np.sum(np.exp(scores.astype(np.float64) - best_s)))
+            ids.append(int(cand_ids[p, best]))
+            confs.append(1.0 / z if z > 0.0 else 0.0)
+            prev = ids[-1]
+        return ids, confs, logits
+
+
+def draft_reference(w: PackWeights, prompt, anchor=None, pos0=None):
+    ref = Reference(w)
+    cache = Cache(ref.c.n_layers)
+    d = DraftReference(w)
+    capture = {l: None for l in d.target_layers}
+    logits = ref.forward(prompt, cache, capture)
+    if anchor is None:
+        anchor = int(np.argmax(logits[-1]))
+    if pos0 is None:
+        pos0 = len(prompt)
+    ids, confs, block_logits = d.forward(prompt, anchor, pos0, capture)
+    return anchor, ids, confs, block_logits, logits
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--pack", required=True)
@@ -440,6 +634,10 @@ def main():
     ap.add_argument("--generate", type=int, default=0)
     ap.add_argument("--logits-out", help="the prompt's rows' logits (with --tokens), or the generated rows' (with --generate)")
     ap.add_argument("--dump", help="directory: per-layer streams of the prompt (npz)")
+    ap.add_argument("--draft-out", help="npy: the DFlash-2 drafter's block ids and confidences [15, 2]")
+    ap.add_argument("--draft-logits-out", help="npy: the drafter's block head logits [15, vocab]")
+    ap.add_argument("--draft-anchor", type=int, default=None, help="anchor token (default: the prompt's greedy next)")
+    ap.add_argument("--draft-pos", type=int, default=None, help="anchor position (default: prompt length)")
     ap.add_argument("--threads", type=int, default=0)
     a = ap.parse_args()
     w = CheckpointWeights(a.checkpoint, a.pack) if a.checkpoint else PackWeights(a.pack)
@@ -447,11 +645,27 @@ def main():
     if a.tokens is None:
         ap.error("--tokens is required")
     ids = [int(x) for x in a.tokens.split(",")]
+    result = {}
+    if a.draft_out or a.draft_logits_out:
+        if not isinstance(w, PackWeights) or a.checkpoint:
+            ap.error("--draft-out/--draft-logits-out read the pack's dflash.* tensors (use --pack without --checkpoint)")
+        anchor, dids, dconf, dlogits, _ = draft_reference(w, ids, a.draft_anchor, a.draft_pos)
+        if a.draft_out:
+            arr = np.ascontiguousarray(np.array([dids, dconf], dtype=np.float32).T)
+            np.save(a.draft_out, arr)
+        if a.draft_logits_out:
+            np.save(a.draft_logits_out, dlogits)
+        result.update({"draft_anchor": anchor, "drafts": dids, "draft_conf": dconf})
+    if (a.draft_out or a.draft_logits_out) and a.generate == 0 and a.logits_out is None and a.dump is None:
+        result["generated"] = []
+        print(json.dumps(result))
+        return
     logs = []
     out = greedy(ref, ids, a.generate, logs, a.dump)
     if a.logits_out:
         np.save(a.logits_out, np.concatenate(logs, 0))
-    print(json.dumps({"generated": out}))
+    result["generated"] = out
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

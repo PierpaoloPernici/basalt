@@ -121,6 +121,9 @@ inline bool block_meta(const GgufFile& g, dense::BlockDrafter& d, int H, int n_l
     d.head_dim = u("attention.key_length");
     d.theta = f("rope.freq_base");
     d.eps = f("attention.layer_norm_rms_epsilon");
+    const float dm = f("output_multiplier"), dc = f("final_logit_softcapping");
+    d.output_mult = dm > 0.0f ? dm : 1.0f;
+    d.logit_softcap = dc > 0.0f ? dc : 0.0f;
     const int n_blocks = u("block_count");
     d.target_layers.clear();
     if (const MetaValue* t = g.get(std::string(kArch) + ".dflash.target_layers"))

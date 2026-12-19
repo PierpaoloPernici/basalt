@@ -61,7 +61,10 @@ The `muse_glimmer` architecture (code in `src/models/muse_glimmer`):
   in a ring of window + prompt-chunk cells (2,048 + 4,096) and only the 13 full layers are quantized. With NVFP4 on
   the full layers, 1M context fits a 32 GB card (about 3.7 KiB/position plus ~240 MiB of rings); `--kv-resident`
   streaming is not available with a quantized hybrid cache.
-- Drafter: the pack's DFlash-2 block drafts with `--spec 16` (15 drafts and the anchor); `--spec 0` turns it off.
+- Drafter: the pack's DFlash-2 block drafts with `--spec 16` (15 drafts and the anchor); `--spec 0` turns it off. The
+  assistant config carries no `output_multiplier` or `final_logit_softcapping` (SGLang parses those as 1.0 and none
+  for this draft), so the drafter's block logits are not scaled or softcapped; the pack's optional metadata keys are
+  supported when another assistant specifies them.
 - Images: `--vision dynamic` (or a GPU number) starts the in-engine encoder. An image is resized to its aspect-ratio
   patch grid (28-pixel merged cells, at most 4,096 merged tokens) and encoded on the card by the 50-layer vision tower;
   the text model then reads its rows at the `<|patch|>` positions.
@@ -80,6 +83,15 @@ against `tools/muse_glimmer_reference.py --logits-out` and the reference's greed
 `The capital of France is`, with the logits within 0.64 max absolute of the float32 reference (a BF16/FP16 simulation of
 the same forward is 0.69). `muse_glimmer_parity` checks the shared kernels at the model's geometry (head width 128,
 window 2048, NoPE, the separate gate and the logits' cap), and `tests/kernels` runs its microbench lines.
+
+`tests/models/muse_glimmer/draft_parity_test` (a pack and its GPU) checks the DFlash-2 drafter against
+`tools/muse_glimmer_reference.py --draft-out D.npy --draft-logits-out L.npy` on the five-token prompt: the 15 draft ids
+match exactly (`26, 589, 3168, 373, 702, 1574, 954, 6996, 323, 290, 6996, 373, 310, 290, 3721`), the confidences
+within 0.018, the block head logits (15 rows x 202,048) within 0.294 max absolute (RMS 0.054) and every row's top-1
+token matches; a second call on the same anchor gives bit-identical ids and confidences. With greedy decoding the
+fixed prompt `954,7963,323,11698,373` (`basalt --model ... --tokens 954,7963,323,11698,373 --max-context 4096
+--max-new 128 --spec 16 --temperature 0`) accepts 118 of 135 drafts (87.4%) over 9 windows, 14.11 tokens per window
+(draft 2.75 ms, verify 17.16 ms). Live chat at temperature 1 with top-k 64 accepts about 39-40%.
 
 The vision tower was checked against a NumPy reference built from the pack's `vision/mmproj`: on a 56 x 56 picture the
 position-embedding + patch rows match to 1e-6 and early layers to the BF16/FP16 rounding of the stack (cosine

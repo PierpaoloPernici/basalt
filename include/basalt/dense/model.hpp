@@ -99,6 +99,7 @@ struct BlockDrafter {
     int block = 0, mask_id = 0, conv_group = 0, rank = 0, top_k = 0, window = 0;
     int n_head = 0, n_kv = 0, head_dim = 0;
     float theta = 0.0f, eps = 1e-6f;
+    float output_mult = 1.0f, logit_softcap = 0.0f;   // the drafter head's scale and cap (none: 1, 0)
     std::vector<int> target_layers;          ///< the target layers whose outputs it reads, in order
     std::vector<Linear> fc;                  ///< per target layer, its block of the feature projection
     const float *hidden_norm = nullptr, *norm = nullptr;

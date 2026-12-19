@@ -385,6 +385,9 @@ public:
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) { (void) row0; (void) n; (void) picks; (void) top; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
     /// The logits of row `row` of the last decoded window (n_vocab floats).
     virtual Result copy_logits(int row, float* out) { (void) row; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
+    /// The block drafter's head logits from the last draft_begin: rows 1 .. block - 1 of its block, each `cols`
+    /// values (the model's vocabulary) in row-major order. A diagnostic for drafter parity; dense block drafters only.
+    virtual Result copy_draft_logits(float* out, int64_t cols) { (void) out; (void) cols; return {Status::NotImplemented, "this model keeps no draft logits"}; }
     /// low: the VRAM the session can give back goes back to the driver; else it is taken again. The slots it holds now,
     /// left at -1 by a session with no cache to lend (it answers ok and SLEEP goes on to the driver). Without this the
     /// model cannot sleep.

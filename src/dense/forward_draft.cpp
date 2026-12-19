@@ -150,6 +150,9 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     } else {
         prod(m, m.w.head, hq, b.hl, Rh, s);
     }
+    // the drafter head's own post-processing, when its config states one (Muse's assistant leaves them unset)
+    if (bd.output_mult != 1.0f || bd.logit_softcap > 0.0f)
+        kernels::logit_softcap_scale(b.hl, (int64_t) Rh * nv, bd.output_mult, bd.logit_softcap, s);
     {   // the selector's projection of every row (BF16 weights) on the window gemm; wnorm already packed b.xq when head_wg
         wg::Call c;
         c.fmt = wg::Format::Bf16;

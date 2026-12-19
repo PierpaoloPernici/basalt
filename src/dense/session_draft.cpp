@@ -298,4 +298,16 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
     return {};
 }
 
+Result Session::copy_draft_logits(float* out, int64_t cols) {
+    if (!block_ || n_draft_ <= 0) return fail(m_.o.arch + ": the block drafter has no logits");
+    const Linear& hd = m_.w.head;
+    const int64_t nv = (hd.type == kTypeNvfp4Planes || hd.type == kTypeF8) && hd.rows > kDraftVocab ? kDraftVocab : m_.g.n_vocab;
+    if (cols != nv) return fail(m_.o.arch + ": the drafter's logits have " + std::to_string(nv) + " columns, not " + std::to_string(cols));
+    if (cudaStreamSynchronize(st_.stream) != cudaSuccess)
+        return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    if (basalt::core::device_copy(out, m_.ws.hl, (size_t) n_draft_ * (size_t) cols * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+        return fail(m_.o.arch + ": the drafter's logits copy failed");
+    return {};
+}
+
 }  // namespace basalt::dense

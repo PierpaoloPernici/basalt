@@ -719,7 +719,11 @@ class GlimmerDrafter:
                 A + "attention.key_length": int(c["head_dim"]),
                 A + "feed_forward_length": int(c["intermediate_size"]),
                 A + "rope.freq_base": C.f32(c["rope_parameters"]["rope_theta"]),
-                A + "attention.layer_norm_rms_epsilon": C.f32(c["rms_norm_eps"])}
+                A + "attention.layer_norm_rms_epsilon": C.f32(c["rms_norm_eps"]),
+                **({A + "output_multiplier": C.f32(dc["output_multiplier"])}
+                   if "output_multiplier" in dc else {}),
+                **({A + "final_logit_softcapping": C.f32(dc["final_logit_softcapping"])}
+                   if dc.get("final_logit_softcapping") else {})}
 
     def float_bytes(self, name) -> bytes:
         t = self.tensors[name]
